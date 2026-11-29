@@ -42,6 +42,86 @@
 
 モバカルとのAPI連携は行いません。患者管理で対応患者のHTTPS URL（movacal.netまたはそのサブドメイン）を登録します。住所が空欄の場合は施設住所を地図に使用します。
 
+## AI エージェントから使う（caravan MCP）
+
+`scripts/mcp.ts` は、AI アプリから Open Caravan の患者情報と予定を扱うためのローカル MCP サーバーです。来月の訪問予定を AI に組ませる、患者の希望曜日・NG を直してもらう、といった用途を想定しています。次のアプリから使えます。
+
+- Claude Code（CLI）／Claude デスクトップアプリ
+- Codex CLI／Codex デスクトップアプリ（ChatGPT アプリの Codex。設定は CLI と共通）
+
+```
+AI アプリ ──stdio──> scripts/mcp.ts（この Mac で起動）──HTTPS（端末証明書 .p12 ＋ API トークン）──> Worker /api/agent/* ──> D1
+```
+
+MCP サーバーは AI アプリが必要なときに起動します。本番には端末証明書（mTLS）と API トークンの両方で接続するので、証明書のない端末からはトークンがあっても使えません。トークンは `/api/agent/*` だけに使え、ほかの API（画面用）には使えません。
+
+### ツール
+
+| ツール | 内容 | 主な入力 |
+|---|---|---|
+| `list_patients` | 有効な患者の一覧。名前・カナ・患者番号・居宅／施設・施設（名前・住所）・住所（患者の住所。なければ施設の住所）・地域（町名）・訪問回数・希望曜日とNG（患者の設定、施設の設定、両方を合わせた `effectivePrefs`）と備考・前回の訪問・次回の予定・指定月の予定 | `month`（YYYY-MM。省略時は来月） |
+| `list_staff` | 予定の担当にできる有効なスタッフ（エージェント自身は含まない） | なし |
+| `list_appointments` | 期間内のすべての予定（一般予定も含む）と、患者名・施設名・住所。担当者の空きや日ごとの回り方を調べる | `from`、`to`（最大62日） |
+| `plan_appointments` | 単発の訪問予定の一括登録（最大300件）。既定は確認だけの `dryRun` | `items`（患者・日付・開始／終了・担当）、`dryRun`、予定ごとの `allowNg` |
+| `update_visit_prefs` | 患者の希望曜日・NG・備考・訪問回数の更新（施設の設定は変えない） | `patientId`、`version`、`visitPrefs`、`visitFrequency` |
+
+- 返さない情報: 電話、申し送り、モバカルURL、地図の位置（緯度・経度）、予定メモ
+- 一括登録の検査: NGの曜日・時間帯、同じ患者の同じ日の重複、担当者の時間の重なり、過去日は error で、1件でも error があれば何も登録しません。希望外の曜日と、訪問回数（「月2回」「週1回」「隔週」）と月の件数の差は warning です。NGの枠に入れるときは、その予定に `allowNg` を付けます
+- 曜日×午前／午後で表せない条件（例: 第2水は歯科、次女の仕事が木・土休み）は、患者・施設の「希望・NG」の備考欄に書きます。AI は備考を読んで守るように指示されていますが、一括登録の自動の検査（error／warning）の対象ではありません。登録前に確認してください
+- 予定の変更・削除はできません（アプリの画面で行います）
+- 操作は変更履歴に、トークンの持ち主のスタッフ（例: AIエージェント）として残ります（予定の一括登録は `POST_agent_plan`、希望・NGの更新は `PATCH_patients_visit-prefs`）
+
+### 準備
+
+1. 管理者がエージェント専用のスタッフを登録します（例: ログインID `ai-agent`、名前「AIエージェント」、職種「その他」、一般スタッフ）。パスワードでログインしないので、仮パスワードは使いません
+2. そのスタッフの編集画面の「APIトークン」で、トークンを発行します（期限90日。表示は1回だけ）。スタッフを停止・削除すると、トークンも失効します
+3. リポジトリ直下に `.env.mcp` を作ります（`.env*` は Git の対象外。権限は自分だけが読める 600 にする）
+   ```
+   CARAVAN_URL=https://caravan.YOUR_DOMAIN
+   CARAVAN_TOKEN=oc_...
+   CARAVAN_P12=certificates/open-caravan-mac.p12
+   CARAVAN_P12_PASSWORD_FILE=certificates/open-caravan-mac-password.txt
+   ```
+   証明書のパスは、相対ならリポジトリ直下から数えます。ローカルの開発サーバーで試すときは `CARAVAN_URL=http://127.0.0.1:3000` にします（証明書は不要）
+4. Node 24 以上が必要です（`scripts/mcp.ts` をそのまま実行します。tsx は不要）
+
+### アプリへの登録
+
+デスクトップアプリはシェルの PATH を引き継がないので、`node` は絶対パスで書きます。`which node` で調べます（nvm なら `~/.nvm/versions/node/v26.x.x/bin/node` のような形）。下の `/path/to/open-caravan` はリポジトリの場所です。登録したら、アプリを再起動します。
+
+- **Claude Code**: リポジトリ直下で
+  ```
+  claude mcp add caravan -- node --env-file=/path/to/open-caravan/.env.mcp /path/to/open-caravan/scripts/mcp.ts
+  ```
+- **Claude デスクトップアプリ**: `~/Library/Application Support/Claude/claude_desktop_config.json`（設定 → 開発者 → 設定を編集）の `mcpServers` に追加します
+  ```json
+  "caravan": {
+    "command": "/絶対パス/bin/node",
+    "args": ["--env-file=/path/to/open-caravan/.env.mcp", "/path/to/open-caravan/scripts/mcp.ts"]
+  }
+  ```
+- **Codex（デスクトップアプリと CLI）**: `~/.codex/config.toml` に追加します
+  ```toml
+  [mcp_servers.caravan]
+  command = "/絶対パス/bin/node"
+  args = ["--env-file=/path/to/open-caravan/.env.mcp", "/path/to/open-caravan/scripts/mcp.ts"]
+  startup_timeout_sec = 30
+  ```
+
+### 使い方
+
+「12月の訪問予定を組んで。まず dryRun の結果を表で見せて」のように頼みます。AI は `list_patients` と `list_appointments` で状況を調べ、`plan_appointments` を dryRun で試して結果を見せます。内容を確認して承認したら、本登録（`dryRun: false`）させます。希望・NGの更新も、内容を確認してから承認します。登録した予定はカレンダーに出て、変更履歴で確かめられます。
+
+### 運用と注意
+
+- 患者名・住所・施設・予定・希望とNGの備考が、使っている AI サービス（Claude なら Anthropic、Codex なら OpenAI）に送られます。院内の個人情報の取り扱いに沿って使ってください
+- トークンの期限（90日）が切れたら、スタッフ画面で発行し直し、`.env.mcp` の `CARAVAN_TOKEN` を書き換えます。不要になったトークンや、漏れたおそれがあるトークンはすぐ失効します
+- nvm などで Node を更新して `node` のパスが変わったら、デスクトップアプリの設定のパスも直します
+- 困ったとき
+  - `エラー 401`: トークンが無効・期限切れ・失効済み、または持ち主のスタッフが停止されています
+  - `エラー 403` や接続できない: 端末証明書（`CARAVAN_P12` とパスワード）を確かめます
+  - ツールが出てこない: `node` の絶対パスと Node のバージョン（24以上）を確かめ、ターミナルで `node --env-file=/path/to/open-caravan/.env.mcp /path/to/open-caravan/scripts/mcp.ts` を実行してエラーが出ないか見ます（何も出ずに入力待ちになれば正常です。Ctrl+C で終了）
+
 ## 勤怠の記録（労働基準監督署への説明）
 
 厚生労働省「労働時間の適正な把握のために使用者が講ずべき措置に関するガイドライン」に沿って、次のように記録します。

@@ -12,7 +12,8 @@
     "deploy": "npm exec --package=wrangler@4 -- wrangler deploy",
     "db:migrate": "npm exec --package=wrangler@4 -- wrangler d1 migrations apply open-caravan-db --remote",
     "preview:fixture": "node scripts/build-preview.mjs",
-    "device-cert": "node --env-file-if-exists=.env.device-cert scripts/device-cert.mjs"
+    "device-cert": "node --env-file-if-exists=.env.device-cert scripts/device-cert.mjs",
+    "mcp": "node --env-file=.env.mcp scripts/mcp.ts"
   },
   "dependencies": {
     "@geolonia/normalize-japanese-addresses": "3.1.3",

@@ -1,0 +1,132 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {readFileSync,readdirSync} from 'node:fs';
+import {SQLite} from '../scripts/sqlite';import sourceWorker from '../worker/index';import type {Env} from '../worker/types';
+import {addDays,dateKey,nextMonth} from '../src/lib/date';
+import {monthlyRange} from '../worker/agent';
+import {toolRequest} from '../scripts/mcp';
+const worker=process.env.TEST_BUNDLE?(await import('../build/worker.js' as string)).default:sourceWorker;
+
+async function fixture(){
+ const db=new SQLite();for(const file of readdirSync('migrations').filter(f=>f.endsWith('.sql')).sort())db.raw.exec(readFileSync('migrations/'+file,'utf8'));
+ const env:Env={MTLS_MODE:'local',DB:db,APP_ORIGIN:'http://127.0.0.1:3000',AUTH_PEPPER:'test-secret-pepper-32-bytes-long-value',SETUP_TOKEN:'test-setup-token-32-bytes-long-value',SETUP_EXPIRES:String(Date.now()+86400000)};
+ let cookie='',csrf='',rev=0;
+ async function call(path:string,method='GET',body?:unknown,headers:Record<string,string>={}){const res=await worker.fetch(new Request(env.APP_ORIGIN+'/api/'+path,{method,headers:{Origin:env.APP_ORIGIN,'Content-Type':'application/json',Cookie:cookie,'X-CSRF-Token':csrf,...headers},...(body!==undefined?{body:JSON.stringify(body)}:{})}),env);let data:any;try{data=await res.json();}catch{data=null;}return {res,data};}
+ async function mutate(path:string,method:string,b:any){const r=await call(path,method,{...b,revision:rev});if(r.res.ok)rev=r.data.revision??rev;return r;}
+ // Bearer だけで呼ぶ（Cookie・CSRF・Origin なし）。
+ async function bearer(token:string,path:string,method='GET',body?:unknown){const res=await worker.fetch(new Request(env.APP_ORIGIN+'/api/'+path,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},...(body!==undefined?{body:JSON.stringify(body)}:{})}),env);return {res,data:await res.json().catch(()=>null) as any};}
+ let r=await call('setup','POST',{token:env.SETUP_TOKEN,login:'admin',name:'管理者',password:'test-password-long-enough'});assert.equal(r.res.status,200);
+ r=await call('auth/login','POST',{login:'admin',password:'test-password-long-enough'});cookie=r.res.headers.get('set-cookie')!.split(';')[0];csrf=r.data.csrf;rev=1;const admin=r.data.staff;
+ r=await mutate('staff','POST',{login:'ai-agent',name:'AIエージェント',profession:'その他',color:'#336699',role:'STAFF',active:true});assert.equal(r.res.status,200,JSON.stringify(r.data));const agentId=r.data.id as string;
+ r=await mutate('staff','POST',{login:'nurse',name:'看護師A',profession:'看護師',color:'#d6336c',role:'STAFF',active:true});const nurseId=r.data.id as string;
+ return {db,env,call,mutate,bearer,admin,agentId,nurseId,get revision(){return rev;}};
+}
+const month=nextMonth(dateKey(new Date())).slice(0,7);
+// 来月の最初の指定曜日（0=日）。
+function weekdayIn(m:string,weekday:number,nth=0){let d=m+'-01';while(new Date(d+'T00:00:00Z').getUTCDay()!==weekday)d=addDays(d,1);return addDays(d,nth*7);}
+
+test('API tokens: admin-only issue, shown once, usable only on /api/agent, revocable',async t=>{
+ const f=await fixture();t.after(()=>f.db.close());
+ const issued=await f.call(`staff/${f.agentId}/api-tokens`,'POST',{name:'mac-mcp'});assert.equal(issued.res.status,200,JSON.stringify(issued.data));
+ const secret=issued.data.secret as string;assert.match(secret,/^oc_[a-f0-9]{64}$/);
+ const listed=await f.call(`staff/${f.agentId}/api-tokens`);assert.equal(listed.data.tokens.length,1);assert(!JSON.stringify(listed.data).includes(secret.slice(3)));assert(!('token_hash' in listed.data.tokens[0]));
+ assert.equal((await f.call(`staff/${f.agentId}/api-tokens`,'POST',{name:'mac-mcp'})).res.status,409);
+ assert.equal((await f.bearer(secret,'agent/staff')).res.status,200);
+ // 他の API は Bearer では使えない。
+ assert.equal((await f.bearer(secret,'bootstrap')).res.status,401);
+ assert.equal((await f.bearer('oc_'+'0'.repeat(64),'agent/staff')).res.status,401);
+ assert.equal((await f.bearer('bad','agent/staff')).res.status,401);
+ assert.equal((await f.call('agent/staff')).res.status,401);
+ const revoked=await f.call(`staff/${f.agentId}/api-tokens/${issued.data.token.id}`,'DELETE');assert.equal(revoked.res.status,200);
+ assert.equal((await f.bearer(secret,'agent/staff')).res.status,401);
+ // 期限切れと、持ち主の停止。
+ const second=(await f.call(`staff/${f.agentId}/api-tokens`,'POST',{name:'codex'})).data;assert.equal((await f.bearer(second.secret,'agent/staff')).res.status,200);
+ f.db.raw.prepare('UPDATE api_tokens SET expires_at=? WHERE id=?').run('2000-01-01T00:00:00.000Z',second.token.id);assert.equal((await f.bearer(second.secret,'agent/staff')).res.status,401);
+ const third=(await f.call(`staff/${f.agentId}/api-tokens`,'POST',{name:'third'})).data;
+ const staff=(await f.call('bootstrap')).data.data.staff.find((s:any)=>s.id===f.agentId);
+ assert.equal((await f.mutate('staff/'+f.agentId,'PATCH',{...staff,active:false})).res.status,200);
+ assert.equal((await f.bearer(third.secret,'agent/staff')).res.status,401);
+ assert(f.db.raw.prepare('SELECT revoked_at FROM api_tokens WHERE id=?').get(third.token.id).revoked_at);
+ const audit=f.db.raw.prepare("SELECT action FROM audit WHERE action LIKE '%api_tokens'").all().map((r:any)=>r.action);assert(audit.includes('POST_api_tokens')&&audit.includes('DELETE_api_tokens'));
+});
+
+test('a token cannot issue more tokens',async t=>{
+ const f=await fixture();t.after(()=>f.db.close());
+ // トークンではスタッフ管理（トークン発行を含む）を呼べない。
+ const secret=(await f.call(`staff/${f.agentId}/api-tokens`,'POST',{name:'x'})).data.secret;
+ assert.equal((await f.bearer(secret,`staff/${f.agentId}/api-tokens`,'POST',{name:'y'})).res.status,401);
+});
+
+test('agent patients merge facility prefs, show last/next visits and hide sensitive fields',async t=>{
+ const f=await fixture();t.after(()=>f.db.close());
+ const secret=(await f.call(`staff/${f.agentId}/api-tokens`,'POST',{name:'mac-mcp'})).data.secret;
+ let r=await f.mutate('facilities','POST',{name:'グループホームA',address:'北海道札幌市中央区北1条西2丁目',visitPrefs:{preferred:[{weekday:2,part:'am'}],ng:[{weekday:3,part:'pm'}],note:'水曜午後は入浴'}});assert.equal(r.res.status,200,JSON.stringify(r.data));const facilityId=r.data.id;
+ r=await f.mutate('patients','POST',{number:'P1',name:'架空花子',kana:'カクウハナコ',address:'',movacalUrl:'',facilityId,handover:'秘密の申し送り',phoneContacts:[{label:'長女',phone:'090-0000-0000'}],visitFrequency:'月2回',visitPrefs:{preferred:[{weekday:1,part:'am'}],ng:[],note:''}});assert.equal(r.res.status,200,JSON.stringify(r.data));const pid=r.data.id;
+ const past=addDays(dateKey(new Date()),-3),future=weekdayIn(month,1);
+ for(const date of [past,future])assert.equal((await f.mutate('appointments','POST',{patientId:pid,title:'',date,startTime:'09:00',endTime:'09:30',staffIds:[f.nurseId],memo:''})).res.status,200);
+ const res=await f.bearer(secret,`agent/patients?month=${month}`);assert.equal(res.res.status,200,JSON.stringify(res.data));
+ const p=res.data.data.patients[0];
+ assert.equal(p.name,'架空花子');assert.equal(p.residence,'施設');assert.equal(p.facility.name,'グループホームA');assert.equal(p.area,'中央区');assert.equal(p.address,'北海道札幌市中央区北1条西2丁目');assert.equal(p.addressSource,'facility');assert.equal(p.facility.address,'北海道札幌市中央区北1条西2丁目');assert.equal(p.visitFrequency,'月2回');
+ assert.deepEqual(p.effectivePrefs.preferred,[{weekday:1,part:'am'}]);assert.deepEqual(p.effectivePrefs.ng,[{weekday:3,part:'pm'}]);
+ assert.equal(p.lastVisit.date,past);assert.equal(p.nextAppointment.date,future);assert.equal(p.appointmentsInMonth.length,1);assert.deepEqual(p.appointmentsInMonth[0].staff,['看護師A']);
+ const text=JSON.stringify(res.data);for(const hidden of ['秘密の申し送り','090-0000-0000','handover','movacalUrl','phoneContacts','location'])assert(!text.includes(hidden),hidden);
+ const staff=(await f.bearer(secret,'agent/staff')).data.staff;assert(staff.some((s:any)=>s.id===f.nurseId));assert(!staff.some((s:any)=>s.id===f.agentId));
+ const appts=(await f.bearer(secret,`agent/appointments?from=${month}-01&to=${nextMonth(month+'-01')}`)).data.data.appointments;assert.equal(appts.length,1);assert.equal(appts[0].patientName,'架空花子');assert.equal(appts[0].facilityName,'グループホームA');assert.equal(appts[0].address,'北海道札幌市中央区北1条西2丁目');
+ // 居宅の患者は自分の住所。
+ await f.mutate('patients','POST',{number:'P2',name:'居宅太郎',address:'北海道夕張郡栗山町中央2-1',movacalUrl:'',facilityId:null});
+ const home=(await f.bearer(secret,`agent/patients?month=${month}`)).data.data.patients.find((x:any)=>x.number==='P2');assert.equal(home.address,'北海道夕張郡栗山町中央2-1');assert.equal(home.addressSource,'patient');assert.equal(home.facility,null);assert.equal(home.residence,'居宅');
+});
+
+test('agent plan: dry run, NG/duplicate/overlap errors, allowNg, atomic commit',async t=>{
+ const f=await fixture();t.after(()=>f.db.close());
+ const secret=(await f.call(`staff/${f.agentId}/api-tokens`,'POST',{name:'mac-mcp'})).data.secret;
+ let r=await f.mutate('patients','POST',{number:'P1',name:'患者一',address:'東京都千代田区',movacalUrl:'',facilityId:null,visitFrequency:'月2回',visitPrefs:{preferred:[{weekday:1,part:'am'}],ng:[{weekday:3,part:'am'}],note:''}});const p1=r.data.id;
+ r=await f.mutate('patients','POST',{number:'P2',name:'患者二',address:'東京都港区',movacalUrl:'',facilityId:null});const p2=r.data.id;
+ const mon=weekdayIn(month,1),wed=weekdayIn(month,3),mon2=weekdayIn(month,1,1);
+ const count=()=>f.db.raw.prepare("SELECT count(*) AS n FROM records WHERE kind='appointments'").get().n;
+ const item=(patientId:string,date:string,startTime='09:00',endTime='09:30',extra={})=>({patientId,date,startTime,endTime,staffIds:[f.nurseId],...extra});
+ // dryRun が既定。何も書かない。
+ let res=await f.bearer(secret,'agent/appointments/plan','POST',{items:[item(p1,mon),item(p1,mon2)]});
+ assert.equal(res.res.status,200,JSON.stringify(res.data));assert.equal(res.data.dryRun,true);assert.equal(res.data.ok,true);assert.equal(res.data.created,0);assert.equal(count(),0);
+ // NG・重複・時間の重なり。
+ res=await f.bearer(secret,'agent/appointments/plan','POST',{dryRun:false,items:[item(p1,wed),item(p2,mon),item(p2,mon,'13:00','13:30'),item(p1,mon,'09:15','09:45')]});
+ assert.equal(res.data.ok,false);assert.equal(res.data.created,0);assert.equal(count(),0);
+ assert.match(res.data.items[0].errors.join(),/NG/);assert.equal(res.data.items[1].errors.length,0);assert.match(res.data.items[2].errors.join(),/同じ日/);assert.match(res.data.items[3].errors.join(),/重なって/);
+ // allowNg なら警告にとどまる。希望外は警告。エージェント自身は担当にできない。
+ res=await f.bearer(secret,'agent/appointments/plan','POST',{items:[item(p1,wed,'09:00','09:30',{allowNg:true}),{...item(p2,mon2),staffIds:[f.agentId]}]});
+ assert.equal(res.data.items[0].errors.length,0);assert.match(res.data.items[0].warnings.join(),/NG/);assert.match(res.data.items[1].errors.join(),/エージェント/);
+ // 本登録。訪問回数（月2回）と違えば警告。
+ res=await f.bearer(secret,'agent/appointments/plan','POST',{dryRun:false,items:[item(p1,mon,'09:00','09:30',{memo:'定期',mark:'往'})]});
+ assert.equal(res.data.ok,true,JSON.stringify(res.data));assert.equal(res.data.created,1);assert.equal(count(),1);assert.equal(res.data.frequencyWarnings[0].count,1);
+ const saved=(await f.call(`appointments/${res.data.ids[0]}`)).data.data.appointment;assert.equal(saved.memo,'定期');assert.equal(saved.mark,'往');assert.equal(saved.seriesId,null);
+ assert.equal(f.db.raw.prepare("SELECT actor_id FROM audit WHERE action='POST_agent_plan'").get().actor_id,f.agentId);
+ // 既存の予定と重なる担当者。
+ res=await f.bearer(secret,'agent/appointments/plan','POST',{items:[item(p2,mon,'09:10','09:20')]});assert.match(res.data.items[0].errors.join(),/既存の予定/);
+ // 過去日と入力不正。
+ res=await f.bearer(secret,'agent/appointments/plan','POST',{items:[item(p2,addDays(dateKey(new Date()),-1))]});assert.match(res.data.items[0].errors.join(),/過去/);
+ assert.equal((await f.bearer(secret,'agent/appointments/plan','POST',{items:[]})).res.status,400);
+});
+
+test('agent visit-prefs update checks version and validation',async t=>{
+ const f=await fixture();t.after(()=>f.db.close());
+ const secret=(await f.call(`staff/${f.agentId}/api-tokens`,'POST',{name:'mac-mcp'})).data.secret;
+ const pid=(await f.mutate('patients','POST',{number:'P1',name:'患者一',address:'',movacalUrl:'',facilityId:null,handover:'保持される'})).data.id;
+ const prefs={preferred:[{weekday:2,part:'pm'}],ng:[{weekday:5,part:'am'}],note:'金曜午前はデイ'};
+ let res=await f.bearer(secret,`agent/patients/${pid}/visit-prefs`,'PATCH',{visitPrefs:prefs,visitFrequency:'月1回',version:1});assert.equal(res.res.status,200,JSON.stringify(res.data));assert.equal(res.data.version,2);
+ const p=(await f.call('bootstrap')).data.data.patients[0];assert.deepEqual(p.visitPrefs,prefs);assert.equal(p.visitFrequency,'月1回');assert.equal(p.handover,'保持される');
+ assert.equal((await f.bearer(secret,`agent/patients/${pid}/visit-prefs`,'PATCH',{visitFrequency:'月2回',version:1})).res.status,409);
+ assert.equal((await f.bearer(secret,`agent/patients/${pid}/visit-prefs`,'PATCH',{visitPrefs:{preferred:[{weekday:1,part:'am'}],ng:[{weekday:1,part:'am'}],note:''},version:2})).res.status,400);
+ assert.equal((await f.bearer(secret,`agent/patients/${pid}/visit-prefs`,'PATCH',{version:2})).res.status,400);
+ assert.equal((await f.bearer(secret,'agent/patients/missing/visit-prefs','PATCH',{visitFrequency:'',version:1})).res.status,404);
+ assert.equal(f.db.raw.prepare("SELECT actor_id FROM audit WHERE action='PATCH_patients_visit-prefs'").get().actor_id,f.agentId);
+});
+
+test('monthlyRange reads visit frequency labels',()=>{
+ assert.deepEqual(monthlyRange('月2回'),{min:2,max:2});assert.deepEqual(monthlyRange('月２回'),{min:2,max:2});assert.deepEqual(monthlyRange('週1回'),{min:4,max:5});assert.deepEqual(monthlyRange('隔週'),{min:2,max:3});assert.equal(monthlyRange(''),null);
+});
+
+test('MCP tools map to agent API requests',()=>{
+ assert.deepEqual(toolRequest('list_patients',{month:'2026-12'}),{method:'GET',path:'agent/patients?month=2026-12'});
+ assert.deepEqual(toolRequest('list_staff',{}),{method:'GET',path:'agent/staff'});
+ assert.deepEqual(toolRequest('list_appointments',{from:'2026-12-01',to:'2027-01-01'}),{method:'GET',path:'agent/appointments?from=2026-12-01&to=2027-01-01'});
+ assert.deepEqual(toolRequest('plan_appointments',{items:[]}),{method:'POST',path:'agent/appointments/plan',body:{items:[],dryRun:true}});
+ assert.deepEqual(toolRequest('update_visit_prefs',{patientId:'a/b',visitFrequency:'月1回',version:3}),{method:'PATCH',path:'agent/patients/a%2Fb/visit-prefs',body:{visitFrequency:'月1回',version:3}});
+});

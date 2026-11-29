@@ -18,6 +18,8 @@ import {attendance,shifts} from './attendance';
 import {backfillSlack,pollSlack,slackStatus} from './slack';
 import {slackIds} from '../src/lib/slack';
 import {monitorConnectSource,monitorTicket} from './monitor';
+import {apiTokens,authenticateAgent,revokeTokensStatement} from './api-tokens';
+import {agent} from './agent';
 const json=(body:unknown,status=200,headers:Record<string,string>={})=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...headers}});
 const security:Record<string,string>={'Strict-Transport-Security':'max-age=31536000','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer','Permissions-Policy':'camera=(), microphone=(), geolocation=()','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"};
 async function bodyOf(req:Request){assert(Number(req.headers.get('content-length')??0)<=2000000,413,'データが大きすぎます。');const text=await req.text();assert(new TextEncoder().encode(text).length<=2000000,413,'データが大きすぎます。');let b:Record<string,unknown>;try{b=JSON.parse(text);}catch{throw new ApiError(400,'JSONが不正です。');}assert(b&&typeof b==='object'&&!Array.isArray(b),400,'送信データが不正です。');return b;}
@@ -25,7 +27,10 @@ async function bodyOf(req:Request){assert(Number(req.headers.get('content-length
 const kept=(b:Record<string,unknown>,current:Doc|null)=>({visitPrefs:b.visitPrefs===undefined?current?.visitPrefs:b.visitPrefs,pharmacyId:b.pharmacyId===undefined?(current?.pharmacyId??null):b.pharmacyId});
 function version(doc:Doc,b:Record<string,unknown>){assert(b.version===doc.version,409,'別のスタッフが更新しました。再読込してください。');}
 async function api(req:Request,env:Env,url:URL):Promise<Response>{
- const [resource,id,operation,...rest]=url.pathname.slice(5).split('/');const certificateRoute=resource==='staff'&&!!id&&operation==='certificates'&&rest.length<=1,geoRoute=resource==='geo';assert(!rest.length||certificateRoute||geoRoute,404,'APIがありません。');const method=req.method;
+ const [resource,id,operation,...rest]=url.pathname.slice(5).split('/');const method=req.method;
+ // エージェント用 API は Bearer トークンだけで認証する（Cookie・CSRF は使わない）。端末証明書の確認は fetch() で済んでいる。
+ if(resource==='agent'){const {staff}=await authenticateAgent(req,env);return json(await agent(env,staff,method,[id,operation,...rest].filter(x=>x!==undefined),url.searchParams,method==='GET'?null:await bodyOf(req)));}
+ const certificateRoute=resource==='staff'&&!!id&&operation==='certificates'&&rest.length<=1,tokenRoute=resource==='staff'&&!!id&&operation==='api-tokens'&&rest.length<=1,geoRoute=resource==='geo';assert(!rest.length||certificateRoute||tokenRoute||geoRoute,404,'APIがありません。');
  if(resource==='health'){assert(method==='GET',405,'操作できません。');await revision(env.DB);return json({status:'ok'});}
  if(resource==='auth'&&id==='login'&&method==='POST'){const r=await login(req,env,await bodyOf(req));return json(r.body,200,{'Set-Cookie':r.cookie});}
  if(resource==='setup'&&!operation&&method==='POST'){if(id==='check')return json(await setupCheck(req,env,await bodyOf(req)));if(!id)return json(await setup(req,env,await bodyOf(req)));}
@@ -39,6 +44,7 @@ async function api(req:Request,env:Env,url:URL):Promise<Response>{
  if(geoRoute){assert(method==='GET',405,'操作できません。');return geoDictionary(url.pathname.slice('/api/geo/'.length),url.searchParams);}
  if(resource==='geocodes'&&!id)return json(await geocodes(env,actor,method,method==='POST'?await bodyOf(req):null));
  if(certificateRoute)return json(await certificates(req,env,actor,id,rest[0],method==='POST'?await bodyOf(req):null));
+ if(tokenRoute)return json(await apiTokens(req,env,actor,id,rest[0],method==='POST'?await bodyOf(req):null));
  // 勤怠と勤務予定表は共有リビジョンを使わず、行ごとに競合を確かめる。
  if(resource==='attendance')return json(await attendance(req,env,actor,method,id,operation,url.searchParams,method==='GET'?null:await bodyOf(req)));
  if(resource==='slack'&&id==='backfill'&&!operation&&method==='POST')return json(await backfillSlack(env,actor,await bodyOf(req)));
@@ -131,7 +137,7 @@ async function api(req:Request,env:Env,url:URL):Promise<Response>{
  const future=await env.DB.prepare("SELECT count(*) AS n FROM records WHERE kind='appointments' AND cancelled=0 AND starts_at>=? AND EXISTS(SELECT 1 FROM json_each(json_extract(data,'$.staffIds')) WHERE value=?)").bind(new Date().toISOString(),id).first<{n:number}>();
  assert(!future?.n,409,`今後の予定が${future?.n}件あります。担当・同行を変更してから削除するか、停止してください。`);
  const {passwordHash,...rest}=current;entries=[{kind:resource,doc:{...rest,active:false,deleted:true,version:current.version+1}}];
- revokeLater=await activeCertificateIds(env,id);extra.push(env.DB.prepare('DELETE FROM sessions WHERE staff_id=?').bind(id),revokeAllStatement(env,id));
+ revokeLater=await activeCertificateIds(env,id);extra.push(env.DB.prepare('DELETE FROM sessions WHERE staff_id=?').bind(id),revokeAllStatement(env,id),revokeTokensStatement(env,id));
  }else if(['patients','facilities','pharmacies','nursingStations','careSupportOffices','staff'].includes(resource)){
  assert(method==='POST'&&!id||method==='PATCH'&&id,405,'操作できません。');let current:Doc|null=null;if(id){current=await get(env.DB,id,resource);assert(current&&!current.deleted,404,'データがありません。');version(current,b);}const nextId=id??crypto.randomUUID();
  let data:Record<string,unknown>;const pharmacyExists=async(d:Record<string,unknown>)=>{if(d.pharmacyId)assert(await get(env.DB,String(d.pharmacyId),'pharmacies'),400,'薬局がありません。');};
@@ -150,7 +156,7 @@ async function api(req:Request,env:Env,url:URL):Promise<Response>{
  if(current)data={...data,passwordHash:current.passwordHash,...(current.mustChangePassword?{mustChangePassword:true,temporaryExpires:current.temporaryExpires}:{})};
  else{const t=await temporaryFields(env);temporary={password:t.password,expires:t.fields.temporaryExpires};data={...data,...t.fields};}
  if(id&&!data.active)extra.push(env.DB.prepare('DELETE FROM sessions WHERE staff_id=?').bind(id));
- if(id&&!data.active){revokeLater=await activeCertificateIds(env,id);extra.push(revokeAllStatement(env,id));}
+ if(id&&!data.active){revokeLater=await activeCertificateIds(env,id);extra.push(revokeAllStatement(env,id),revokeTokensStatement(env,id));}
  }
  entries=[{kind:resource,doc:{...data,id:nextId,version:current?current.version+1:1}}];entity=nextId;
  }else throw new ApiError(404,'APIがありません。');
