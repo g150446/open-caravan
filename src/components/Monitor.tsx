@@ -2,10 +2,11 @@ import {useEffect,useRef,useState} from 'react';
 import type {Api} from '../models';
 import {createMonitorPlayer,type MonitorPlayer} from '../lib/monitorAudio';
 
-type Call={id:string;caller:string;state:string;note:string;canTransfer:boolean;startedAt:number};
+type Call={id:string;caller:string;state:string;note:string;canTransfer:boolean;test?:boolean;startedAt:number};
 type Turn={at:string;role:string;text:string};
 type Memo={at:string;kind:string;summary:string;name:string;callbackNumber:string};
-type PastCall={id:string;startedAt:string|null;caller:string;utterances:number;preview:string;memo?:Memo|null};
+// hasStaff: 担当者（人）が話した通話。AI 応答オフの着信と AI からの転送を、通話の後に文字起こししたもの。
+type PastCall={id:string;startedAt:string|null;caller:string;utterances:number;preview:string;memo?:Memo|null;hasStaff?:boolean};
 type Transcript={id:string;turns:Turn[];memo?:Memo|null};
 // 担当者の在席状態。在席中は AI が担当者へ転送し、離席中は折り返しの連絡先を聞いて電話を切る。
 type Presence={status:'present'|'away';changedBy:string|null;changedAt:number|null;editable:boolean};
@@ -20,13 +21,16 @@ const AUTO_LISTEN_KEY='monitor.autoListen';
 const RENEW_MS=10*60*1000,RECONNECT_MS=3000,TICKET_RETRY_MS=15000,TICKET_REUSE_MS=30000,FAILURES_BEFORE_HINT=3;
 const certificateHint='端末証明書が選択されていない可能性があります。Chrome を完全に終了して開き直し、証明書を選択してください（Android は Chrome を強制停止してから開き直します）。';
 
+// 文字起こしの話者。USER は発信者、STAFF は担当者（人どうしの通話）、ASSISTANT は AI。
+const roleLabels:Record<string,string>={USER:'発信者',STAFF:'担当者',ASSISTANT:'AI'};
+const roleClasses:Record<string,string>={USER:'caller',STAFF:'staff',ASSISTANT:'ai'};
 const clock=(at:string|number)=>new Date(at).toLocaleTimeString('ja-JP',{hour:'2-digit',minute:'2-digit'});
 const dateTime=(at:string|null)=>at?new Date(at).toLocaleString('ja-JP',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'日時不明';
 
 function Turns({turns,follow}:{turns:Turn[];follow?:boolean}){
  const box=useRef<HTMLDivElement>(null);
  useEffect(()=>{if(follow&&box.current)box.current.scrollTop=box.current.scrollHeight;},[turns.length,follow]);
- return <div className="monitor-turns" ref={box}>{turns.map((t,i)=><p key={i} className={t.role==='USER'?'caller':'ai'}><small>{t.role==='USER'?'発信者':'AI'}・{clock(t.at)}</small>{t.text}</p>)}</div>;
+ return <div className="monitor-turns" ref={box}>{turns.map((t,i)=><p key={i} className={roleClasses[t.role]??'ai'}><small>{roleLabels[t.role]??'AI'}・{clock(t.at)}</small>{t.text}</p>)}</div>;
 }
 
 function MemoView({memo}:{memo:Memo}){
@@ -74,7 +78,7 @@ export function MonitorView({api}:{api:Api}){
  // 聴取中でなければ、進行中の AI 通話を自動で聴く。新しく始まった通話ならチャイムを鳴らす。
  function autoListenTo(next:Call[],known:Map<string,string>,initial:boolean){
   if(!autoListenRef.current||listeningId.current||requestedId.current)return;
-  const candidates=next.filter(c=>c.state==='active'&&!stoppedIds.current.has(c.id)),fresh=initial?undefined:candidates.find(c=>!known.has(c.id)),call=fresh??candidates[0];
+  const candidates=next.filter(c=>c.state==='active'&&!c.test&&!stoppedIds.current.has(c.id)),fresh=initial?undefined:candidates.find(c=>!known.has(c.id)),call=fresh??candidates[0];
   if(!call)return;
   if(fresh)void wakeAudio().then(ok=>{if(ok)player.current?.chime();});
   requestedId.current=call.id;send({type:'listen',id:call.id});
@@ -169,12 +173,12 @@ export function MonitorView({api}:{api:Api}){
   {message&&<p className={message.error?'monitor-message error':'monitor-message'} role="status">{message.text}</p>}
   {calls.length===0?<p className="monitor-empty">進行中の通話はありません</p>:calls.map(call=><section className="monitor-call" key={call.id}>
    <div><strong>発信者 {call.caller||'不明'}</strong><small>{clock(call.startedAt)} 開始・{stateLabels[call.state]??call.state}{call.note&&`（${call.note}）`}</small></div>
-   <div className="monitor-actions">{listening===call.id?<button onClick={()=>stopListening(call.id)}>聴取を停止</button>:<button className="primary" onClick={()=>void listen(call.id)}>聴く</button>}{targets.map(target=><button key={target} disabled={!call.canTransfer||call.state!=='active'} title={targetLabels[target]?'AI が一言案内してから、受付の電話機とスマートフォンを鳴らします':undefined} onClick={()=>transfer(call,target)}>{targetLabel(target)}</button>)}</div>
+   <div className="monitor-actions">{listening===call.id?<button onClick={()=>stopListening(call.id)}>聴取を停止</button>:<button className="primary" onClick={()=>void listen(call.id)}>聴く</button>}{!call.test&&targets.map(target=><button key={target} disabled={!call.canTransfer||call.state!=='active'} title={targetLabels[target]?'AI が一言案内してから、受付の電話機とスマートフォンを鳴らします':undefined} onClick={()=>transfer(call,target)}>{targetLabel(target)}</button>)}</div>
    {(live[call.id]?.length??0)>0&&<Turns turns={live[call.id]} follow/>}
   </section>)}
   <h2 className="monitor-heading">過去の会話</h2>
   {past.length===0?<p className="monitor-empty">文字起こしはまだありません</p>:<ul className="monitor-past">{past.map(item=><li key={item.id}>
-   <button aria-expanded={openId===item.id} onClick={()=>togglePast(item.id)}><strong>{dateTime(item.startedAt)}</strong><span>発信者 {item.caller||'不明'}・{item.utterances}発話</span>{item.memo?<MemoView memo={item.memo}/>:<small>{item.preview}</small>}</button>
+   <button aria-expanded={openId===item.id} onClick={()=>togglePast(item.id)}><strong>{dateTime(item.startedAt)}</strong><span>発信者 {item.caller||'不明'}・{item.utterances}発話{item.hasStaff&&<b className="monitor-staff-badge">担当者対応</b>}</span>{item.memo?<MemoView memo={item.memo}/>:<small>{item.preview}</small>}</button>
    {openId===item.id&&(transcript?.id===item.id?<Turns turns={transcript.turns}/>:<p className="hint">読み込み中…</p>)}
   </li>)}</ul>}
  </div>;

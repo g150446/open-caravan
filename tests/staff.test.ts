@@ -20,6 +20,15 @@ async function enroll(f:ReturnType<typeof fixture>,admin:any,body:any,password:s
 }
 const staffOf=async(f:ReturnType<typeof fixture>,admin:any,id:string)=>(await f.call(admin,'bootstrap')).data.data.staff.find((s:any)=>s.id===id);
 
+test('ordinary staff cannot read database usage',async t=>{
+ const f=fixture(),admin=await f.setup();
+ t.after(()=>f.db.close());
+ await enroll(f,admin,nurse,'nurse-password-long');
+ const staff=await f.login('nurse','nurse-password-long');
+ assert(staff);
+ assert.equal((await f.call(staff,'database-usage')).status,403);
+});
+
 test('admins stop and resume staff; stopped staff cannot log in',async()=>{
  const f=fixture(),admin=await f.setup();
  const id=await enroll(f,admin,nurse,'nurse-password-long');

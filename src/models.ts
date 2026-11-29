@@ -8,7 +8,8 @@ export interface VisitPrefs {preferred:VisitSlot[];ng:VisitSlot[];note:string;}
 export interface Organization {id:string;version:number;name:string;kana?:string;address:string;phone?:string;fax?:string;}
 export interface Pharmacy extends Organization {phone:string;fax:string;openDays:number[];holidayClosed:boolean;hours:string;note:string;}
 export interface Facility extends Organization {location?:string;color?:string;visitPrefs?:VisitPrefs;pharmacyId?:string|null;}
-export interface Patient {id:string;version:number;number:string;name:string;kana:string;address:string;movacalUrl:string;handover:string;visitFrequency?:string;facilityId:string|null;location?:string;active:boolean;visitPrefs?:VisitPrefs;pharmacyId?:string|null;nursingStationId?:string|null;careSupportOfficeId?:string|null;}
+export interface PatientPhoneContact {label:string;phone:string;}
+export interface Patient {id:string;version:number;number:string;name:string;kana:string;address:string;movacalUrl:string;handover:string;phoneContacts?:PatientPhoneContact[];visitFrequency?:string;facilityId:string|null;location?:string;active:boolean;visitPrefs?:VisitPrefs;pharmacyId?:string|null;nursingStationId?:string|null;careSupportOfficeId?:string|null;}
 // 予定に付けるマーク（クロスログのアイコンと同じ意味）: 初=初診, 往=往診, 注=注射予定
 export const visitMarks=['初','往','注'] as const;export type VisitMark=typeof visitMarks[number]|'';
 export interface Appointment {id:string;version:number;patientId:string|null;title:string;staffIds:string[];startsAt:string;endsAt:string;memo:string;mark?:VisitMark;seriesId:string|null;occurrenceDate:string|null;exception:boolean;cancelled:boolean;}
@@ -18,5 +19,6 @@ export type MasterResource=keyof Masters;
 export type MasterRecord=Masters[MasterResource][number];
 export interface Detail {appointment:Appointment;previous:Appointment[];next:Appointment[];series:Series|null;}
 export type Api=(path:string,method?:string,body?:unknown)=>Promise<any>;
+export interface DatabaseUsage {sizeBytes:number;limitBytes:number|null;checkedAt:string;}
 export interface Settings {officeName:string;officeAddress:string;marginMinutes:number;officeLocation:string;detourFactor:number;speedKmh:number;shiftPatterns:ShiftPattern[];legalHolidayWeekday:number;weekStartWeekday:number;autoBreakMinutes:number;routeMode?:'google'|'estimate';slack?:{configured:boolean;polledAt:string|null};version:number;}
 export interface RouteResult {stops:{ids:string[];address:string}[];legs:{minutes:number;meters:number}[];skipped:string[];map:string|null;points?:({lat:number;lng:number}|null)[];estimated?:boolean;unlocated?:string[];}

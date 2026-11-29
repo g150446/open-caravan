@@ -155,6 +155,7 @@ npm exec --package=wrangler@4 -- wrangler deploy
 | `CLOUDFLARE_API_TOKEN` | シークレット | スタッフ画面から証明書を発行・失効するためのトークン。権限は対象ゾーンの「SSL および証明書: 編集」と「ゾーン: 読み取り」だけ |
 | `CLOUDFLARE_ZONE_ID` | テキスト | 任意。未設定なら `MTLS_HOST` からゾーンを検索 |
 | `CERT_VALIDITY_DAYS` | テキスト | 任意。スタッフ画面で発行する証明書の有効日数（既定365） |
+| `D1_PLAN` | テキスト | 任意。基本設定のD1容量上限を表示するには、契約に合わせて `free`（500 MB）または `paid`（10 GB）を指定。未設定時は実使用量と取得時刻を表示します |
 | `GOOGLE_MAPS_API_KEY` | シークレット | 任意。訪問ルートを道路の距離・時間で計算する場合だけ設定。Google Cloud で Routes API と Maps Static API を有効にして作ったキー（API の制限でこの2つだけに絞る）。未設定なら見積もりモードで動く |
 | `SLACK_BOT_TOKEN` | シークレット | 任意。Slack の #出勤退勤 の投稿を打刻にする場合だけ設定。下の「Slack の #出勤退勤 との連携」で作る Bot User OAuth Token（`xoxb-…`） |
 | `SLACK_CHANNEL_ID` | テキスト | 任意。#出勤退勤 のチャンネルID（`C…`） |

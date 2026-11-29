@@ -26,6 +26,63 @@ test('DB-backed login throttling survives requests and unknown IDs',async()=>{co
 
 test('initial runtime check validates secret without creating accounts',async()=>{const f=fixture();assert.equal((await f.call('setup/check','POST',{token:'bad'})).res.status,403);assert.equal((await f.call('setup/check','POST',{token:f.env.SETUP_TOKEN})).res.status,200);assert.equal(f.db.raw.prepare('SELECT COUNT(*) AS n FROM records').get()!.n,0);await f.initialize();assert.equal((await f.call('setup/check','POST',{token:f.env.SETUP_TOKEN})).res.status,409);f.db.close();});
 
+test('database usage reports size and configured limits to administrators',async t=>{
+ const f=fixture();
+ t.after(()=>f.db.close());
+ assert.equal((await f.call('database-usage')).res.status,401);
+ await f.initialize();
+ const initial=await f.call('database-usage');
+ assert.equal(initial.res.status,200);
+ assert.equal(initial.res.headers.get('cache-control'),'no-store');
+ assert(initial.data.sizeBytes>0);
+ assert.equal(initial.data.limitBytes,null);
+ assert(Number.isFinite(Date.parse(initial.data.checkedAt)));
+ f.env.D1_PLAN='free';
+ assert.equal((await f.call('database-usage')).data.limitBytes,500_000_000);
+ f.env.D1_PLAN='paid';
+ assert.equal((await f.call('database-usage')).data.limitBytes,10_000_000_000);
+ assert.equal((await f.call('changes')).data.revision,f.revision);
+ const prepare=f.db.prepare.bind(f.db);
+ f.db.prepare=sql=>{
+  const statement=prepare(sql);
+  if(sql==='SELECT 1')statement.run=async()=>({meta:{changes:0}});
+  return statement;
+ };
+ assert.equal((await f.call('database-usage')).res.status,503);
+ assert.equal((await f.call('bootstrap')).res.status,200);
+});
+
+test('patient phone contacts persist through edits and the existing CSV format',async t=>{
+ const f=fixture();
+ t.after(()=>f.db.close());
+ await f.initialize();
+ const input={number:'CONTACT01',name:'架空患者',address:'',movacalUrl:'',facilityId:null};
+ const visitPrefs={preferred:[{weekday:1,part:'am'}],ng:[{weekday:1,part:'pm'}],note:''};
+ const phoneContacts=[{label:'本人・携帯',phone:'０９０－００００－００００'},{label:'家族',phone:'+81 (11) 000-0000'}];
+ const expected=[{...phoneContacts[0],phone:'090-0000-0000'},phoneContacts[1]];
+ const saved=await f.mutate('patients','POST',{...input,phoneContacts,visitPrefs});
+ assert.equal(saved.res.status,200);
+ const readPatient=async()=>(await f.call('bootstrap')).data.data.patients[0];
+ const patientPath='patients/'+saved.data.id;
+ let patient=await readPatient();
+ assert.deepEqual(patient.phoneContacts,expected);
+ assert.deepEqual(patient.visitPrefs,visitPrefs);
+ assert.equal((await f.mutate(patientPath,'PATCH',{...input,version:patient.version})).res.status,200);
+ const csv=await f.call('imports/patients/start','POST',{revision:f.revision});
+ const id=csv.data.id;
+ const preview=await f.call('imports/patients/preview','POST',{id,chunk:0,rows:[[input.number,'架空患者 更新','','','','','']]});
+ assert.equal(preview.data.valid,true);
+ const commit=await f.call('imports/patients/commit','POST',{id});
+ assert.equal(commit.res.status,200);
+ patient=await readPatient();
+ assert.deepEqual(patient.phoneContacts,expected);
+ assert.deepEqual(patient.visitPrefs,visitPrefs);
+ const update={...input,version:patient.version,revision:(await f.call('changes')).data.revision};
+ assert.equal((await f.call(patientPath,'PATCH',{...update,phoneContacts:[{label:'本人',phone:'---'}]})).res.status,400);
+ assert.equal((await f.call(patientPath,'PATCH',{...update,phoneContacts:[]})).res.status,200);
+ assert.deepEqual((await readPatient()).phoneContacts,[]);
+});
+
 test('patient visit frequency persists, legacy defaults and CSV updates preserve it',async()=>{
  const f=fixture();await f.initialize();const input={number:'FREQ001',name:'架空患者',kana:'',address:'',movacalUrl:'',handover:'',facilityId:null,visitFrequency:'月1回'};
  assert.equal((await f.mutate('patients','POST',input)).res.status,200);

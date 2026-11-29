@@ -1,6 +1,7 @@
 import {serveStatic} from './static';
 import {z} from 'zod';
 import type {Env,Actor,Doc} from './types';
+import type {DatabaseUsage} from '../src/models';
 import {assert,ApiError} from '../src/lib/errors';
 import {appointmentSchema,facilitySchema,keySchema,organizationSchema,patientSchema,pharmacySchema,settingsSchema,staffSchema,timeSchema} from '../src/lib/validation';
 import {addDays,dateKey,jstDate,timeKey} from '../src/lib/date';
@@ -48,6 +49,14 @@ async function api(req:Request,env:Env,url:URL):Promise<Response>{
  if(id)return json(await snapshot(env.DB,async()=>{const a=await get(env.DB,id,'appointments');assert(a&&!a.cancelled,404,'予定が見つかりません。');let previous:Doc[]=[],next:Doc[]=[];if(a.patientId){previous=(await list(env.DB,'appointments','AND patient_id=? AND cancelled=0 AND starts_at<? ORDER BY starts_at DESC LIMIT 3',[a.patientId,a.startsAt]));next=await list(env.DB,'appointments','AND patient_id=? AND cancelled=0 AND starts_at>? ORDER BY starts_at LIMIT 3',[a.patientId,a.startsAt]);}return {appointment:a,previous,next,series:a.seriesId?await get(env.DB,String(a.seriesId),'series'):null};}));
  const from=keySchema.parse(url.searchParams.get('from')),to=keySchema.parse(url.searchParams.get('to'));assert(to>from&&to<=addDays(from,370),400,'取得期間は1〜370日で指定してください。');
  return json(await snapshot(env.DB,()=>list(env.DB,'appointments','AND cancelled=0 AND starts_at>=? AND starts_at<? ORDER BY starts_at',[jstDate(from).toISOString(),jstDate(to).toISOString()])));
+ }
+ if(resource==='database-usage'&&!id&&!operation&&method==='GET'){
+  assert(actor.role==='ADMIN',403,'管理者のみ閲覧できます。');
+  const {meta}=await env.DB.prepare('SELECT 1').run();
+  const sizeBytes=meta.size_after;
+  assert(typeof sizeBytes==='number'&&Number.isSafeInteger(sizeBytes)&&sizeBytes>=0,503,'データベース使用量を取得できませんでした。');
+  const limitBytes=env.D1_PLAN==='free'?500_000_000:env.D1_PLAN==='paid'?10_000_000_000:null;
+  return json({sizeBytes,limitBytes,checkedAt:new Date().toISOString()} satisfies DatabaseUsage);
  }
  if(resource==='audit'&&method==='GET'){assert(actor.role==='ADMIN',403,'管理者のみ閲覧できます。');return json((await env.DB.prepare('SELECT * FROM audit ORDER BY created_at DESC LIMIT 300').all()).results);}
  if(resource==='imports'&&method==='GET'){assert(actor.role==='ADMIN',403,'管理者のみ操作できます。');assert(isImportKind(id),404,'テンプレートがありません。');return new Response(encodeCsv([csvHeaders[id]]),{headers:{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':`attachment; filename="${id}.csv"`,'Cache-Control':'no-store'}});}
@@ -128,7 +137,7 @@ async function api(req:Request,env:Env,url:URL):Promise<Response>{
  let data:Record<string,unknown>;const pharmacyExists=async(d:Record<string,unknown>)=>{if(d.pharmacyId)assert(await get(env.DB,String(d.pharmacyId),'pharmacies'),400,'薬局がありません。');};
  if(resource==='patients'){
  if(operation==='handover'&&current)data={...current,handover:z.string().max(30000).parse(b.handover)};
- else{assert(!operation,405,'操作できません。');const links=Object.fromEntries(patientOrganizationLinks.map(({field})=>[field,b[field]===undefined?current?.[field]??null:b[field]]));data=patientSchema.parse({...b,...kept(b,current),...links,visitFrequency:b.visitFrequency===undefined?(current?.visitFrequency??''):b.visitFrequency});if(data.facilityId)assert(await get(env.DB,String(data.facilityId),'facilities'),400,'施設がありません。');await pharmacyExists(data);
+ else{assert(!operation,405,'操作できません。');const links=Object.fromEntries(patientOrganizationLinks.map(({field})=>[field,b[field]===undefined?current?.[field]??null:b[field]]));data=patientSchema.parse({...b,...kept(b,current),...links,phoneContacts:b.phoneContacts===undefined?current?.phoneContacts:b.phoneContacts,visitFrequency:b.visitFrequency===undefined?(current?.visitFrequency??''):b.visitFrequency});if(data.facilityId)assert(await get(env.DB,String(data.facilityId),'facilities'),400,'施設がありません。');await pharmacyExists(data);
  for(const {kind,field} of patientOrganizationLinks){if(data[field])assert(await get(env.DB,String(data[field]),kind),400,organizationLabels[kind]+'がありません。');}
  }
  }else if(resource==='facilities'){assert(!operation,405,'操作できません。');data=facilitySchema.parse({...Object.fromEntries(['kana','phone','fax'].map(field=>[field,current?.[field]])),...b,...kept(b,current)});await pharmacyExists(data);}
