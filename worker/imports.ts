@@ -1,3 +1,4 @@
+import {patientForTitle} from '../src/lib/patientName';
 import type {Actor,Doc,Env} from './types';
 import {assert} from '../src/lib/errors';
 import {csvHeaders,isImportKind,type ImportKind} from '../src/lib/csv';
@@ -37,8 +38,9 @@ export async function imports(env:Env,actor:Actor,kind:string,operation:string,b
  const result=patientSchema.safeParse({number:r[0],name:r[1],kana:r[2],address:r[3],facilityId:facility?.id??null,movacalUrl:r[5],handover:r[6],phoneContacts:existing?.phoneContacts,visitFrequency:existing?.visitFrequency??'',location:existing?.location??'',active:existing?.active??true,visitPrefs:existing?.visitPrefs,pharmacyId:existing?.pharmacyId??null,nursingStationId:existing?.nursingStationId??null,careSupportOfficeId:existing?.careSupportOfficeId??null});
  if(!result.success)item.errors.push(...result.error.issues.map(x=>x.message));else{item.entry={kind,doc:{...result.data,id:existing?.id??crypto.randomUUID(),version:existing?existing.version+1:1}};item.action=existing?'更新':'追加';}
  }else{
- const patient=patients.find(p=>p.number===r[0]&&p.active);if(r[0]&&!patient)item.errors.push('患者番号がありません');const logins=(r[5]??'').split('|').filter(Boolean),staffIds=logins.map(l=>staff.find(s=>s.login===l&&s.active)?.id);if(staffIds.some(x=>!x))item.errors.push('有効な担当者IDがありません');if(new Set(logins).size!==logins.length)item.errors.push('担当者が重複しています');
- const result=appointmentSchema.safeParse({patientId:patient?.id??null,title:r[1],date:r[2],startTime:r[3],endTime:r[4],staffIds:staffIds.filter(Boolean),memo:r[6]});
+ // 患者番号が空でも、予定名が登録患者1人の氏名と一致すれば、その患者の予定にする（件名は空にする）。
+ const byNumber=patients.find(p=>p.number===r[0]&&p.active);if(r[0]&&!byNumber)item.errors.push('患者番号がありません');const byName=!r[0]?patientForTitle(r[1]??'',patients):null,patient=byNumber??byName;if(byName)item.action=`追加（患者: ${byName.name}）`;const logins=(r[5]??'').split('|').filter(Boolean),staffIds=logins.map(l=>staff.find(s=>s.login===l&&s.active)?.id);if(staffIds.some(x=>!x))item.errors.push('有効な担当者IDがありません');if(new Set(logins).size!==logins.length)item.errors.push('担当者が重複しています');
+ const result=appointmentSchema.safeParse({patientId:patient?.id??null,title:byName?'':r[1],date:r[2],startTime:r[3],endTime:r[4],staffIds:staffIds.filter(Boolean),memo:r[6]});
  if(!result.success)item.errors.push(...result.error.issues.map(x=>x.message));else{const doc=makeAppointment(result.data);const key=JSON.stringify([doc.patientId,doc.title,doc.startsAt,doc.endsAt]);if(seen.has(key)||appointments.some(a=>a.patientId===doc.patientId&&a.title===doc.title&&a.startsAt===doc.startsAt&&a.endsAt===doc.endsAt))item.errors.push('同じ予定が重複しています');seen.add(key);item.entry={kind,doc};}
  }
  rows.push(item);}

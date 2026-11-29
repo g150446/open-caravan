@@ -18,6 +18,7 @@ import {attendance,shifts} from './attendance';
 import {backfillSlack,pollSlack,slackStatus} from './slack';
 import {slackIds} from '../src/lib/slack';
 import {monitorConnectSource,monitorTicket} from './monitor';
+import {patientForTitle} from '../src/lib/patientName';
 import {apiTokens,authenticateAgent,revokeTokensStatement} from './api-tokens';
 import {agent} from './agent';
 const json=(body:unknown,status=200,headers:Record<string,string>={})=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...headers}});
@@ -51,6 +52,13 @@ async function api(req:Request,env:Env,url:URL):Promise<Response>{
  if(resource==='shifts')return json(await shifts(env,actor,method,id,url.searchParams,method==='GET'?null:await bodyOf(req)));
  if(resource==='changes'&&method==='GET')return json(await revision(env.DB));
  if(resource==='bootstrap'&&method==='GET')return json(await snapshot(env.DB,async()=>{const [staff,patients,facilities,pharmacies,nursingStations,careSupportOffices,settings,slack]=await Promise.all([list(env.DB,'staff'),list(env.DB,'patients'),list(env.DB,'facilities'),list(env.DB,'pharmacies'),list(env.DB,'nursingStations'),list(env.DB,'careSupportOffices'),getSettings(env.DB),slackStatus(env)]);return {staff:staff.map(safeStaff),patients,facilities,pharmacies,nursingStations,careSupportOffices,settings:{...settings,routeMode:env.GOOGLE_MAPS_API_KEY?'google':'estimate',slack}};}));
+ // 件名が患者名なのに患者につながっていない予定（患者番号なしのCSV取込など）。管理者が確かめてからつなぐ。
+ if(resource==='appointments'&&id==='link-candidates'&&!operation&&method==='GET'){
+  assert(actor.role==='ADMIN',403,'管理者のみ操作できます。');
+  return json(await snapshot(env.DB,async()=>{const [patients,items]=await Promise.all([list(env.DB,'patients'),list(env.DB,'appointments',"AND cancelled=0 AND patient_id IS NULL ORDER BY starts_at")]);
+   const out=[];for(const a of items){const p=patientForTitle(String(a.title??''),patients);if(!p)continue;out.push({id:a.id,version:a.version,startsAt:a.startsAt,endsAt:a.endsAt,title:a.title,staffIds:a.staffIds,seriesId:a.seriesId??null,patient:{id:p.id,name:p.name,number:p.number}});if(out.length>=500)break;}
+   return out;}));
+ }
  if(resource==='appointments'&&method==='GET'){
  if(id)return json(await snapshot(env.DB,async()=>{const a=await get(env.DB,id,'appointments');assert(a&&!a.cancelled,404,'予定が見つかりません。');let previous:Doc[]=[],next:Doc[]=[];if(a.patientId){previous=(await list(env.DB,'appointments','AND patient_id=? AND cancelled=0 AND starts_at<? ORDER BY starts_at DESC LIMIT 3',[a.patientId,a.startsAt]));next=await list(env.DB,'appointments','AND patient_id=? AND cancelled=0 AND starts_at>? ORDER BY starts_at LIMIT 3',[a.patientId,a.startsAt]);}return {appointment:a,previous,next,series:a.seriesId?await get(env.DB,String(a.seriesId),'series'):null};}));
  const from=keySchema.parse(url.searchParams.get('from')),to=keySchema.parse(url.searchParams.get('to'));assert(to>from&&to<=addDays(from,370),400,'取得期間は1〜370日で指定してください。');
@@ -91,6 +99,16 @@ async function api(req:Request,env:Env,url:URL):Promise<Response>{
  const day=dateKey(String(a.startsAt));days.add(day);entries.push({kind:resource,doc:{...a,startsAt:jstDate(day,u.startTime).toISOString(),endsAt:jstDate(day,u.endTime).toISOString(),version:a.version+1,exception:!!a.seriesId}});}
  for(const d of deletes){const a=await get(env.DB,d.id,'appointments');assert(a&&!a.cancelled,409,'すでに削除された予定があります。再読込してください。');version(a,d);days.add(dateKey(String(a.startsAt)));entries.push(...await remove(env.DB,a,'one'));}
  entity=[...days].sort().join(',')+':'+ids.length;
+ }else if(resource==='appointments'&&id==='link-patients'){
+ // 件名が患者名の一般予定を、その患者につなぐ。患者はサーバーで件名から決め直す（画面から患者IDは受け取らない）。1件でも合わなければ何も変えない。
+ assert(method==='POST'&&!operation,405,'操作できません。');assert(actor.role==='ADMIN',403,'管理者のみ操作できます。');
+ const items=z.array(z.object({id:z.string().max(100),version:z.number().int().positive()})).min(1,'つなぐ予定がありません。').max(300,'一度につなげるのは300件までです。').parse(b.items);
+ assert(new Set(items.map(i=>i.id)).size===items.length,400,'同じ予定が含まれています。');
+ const patients=await list(env.DB,'patients');
+ for(const item of items){const a=await get(env.DB,item.id,'appointments');assert(a&&!a.cancelled,409,'すでに削除された予定があります。再読込してください。');version(a,item);assert(!a.patientId,409,'すでに患者につながっている予定があります。再読込してください。');
+ const p=patientForTitle(String(a.title??''),patients);assert(p,400,`件名「${String(a.title??'')}」に一致する患者が1人に決まりません。`);
+ entries.push({kind:resource,doc:{...a,patientId:p.id,title:'',version:a.version+1,exception:!!a.seriesId}});}
+ entity='link:'+items.length;result={linked:items.length};
  }else if(resource==='appointments'&&id==='bulk-copy'){
  // 「予定をまとめて複製」。選んだ予定を別の日へ同じ時刻の単発予定として写す。担当を指定すれば全件その担当にする。
  // 同じ患者・同じ開始時刻の予定がすでにある分は写さない（二重に押しても増えない）。マークは写さない（初診などはその回だけのため）。1件でも古ければ何も作らない。
@@ -160,7 +178,7 @@ async function api(req:Request,env:Env,url:URL):Promise<Response>{
  }
  entries=[{kind:resource,doc:{...data,id:nextId,version:current?current.version+1:1}}];entity=nextId;
  }else throw new ApiError(404,'APIがありません。');
- await commit(env.DB,expected,[['pharmacies','nursingStations','careSupportOffices'].includes(resource)?put(env.DB,resource,entries[0].doc):bulkPut(env.DB,entries),...extra],actor.id,method+'_'+resource+(resource==='appointments'&&(id==='bulk-delete'||id==='batch-update'||id==='bulk-copy')?'_'+id:operation?'_'+operation:''),entity);
+ await commit(env.DB,expected,[['pharmacies','nursingStations','careSupportOffices'].includes(resource)?put(env.DB,resource,entries[0].doc):bulkPut(env.DB,entries),...extra],actor.id,method+'_'+resource+(resource==='appointments'&&(id==='bulk-delete'||id==='batch-update'||id==='bulk-copy'||id==='link-patients')?'_'+id:operation?'_'+operation:''),entity);
  // 無効にしたスタッフの証明書は D1 で失効済み。Cloudflare 側の失効は失敗しても保存結果は変えない。
  if(revokeLater.length)await revokeAtCloudflare(env,revokeLater);
  return json({ok:true,revision:expected+1,id:entity,...result,...(temporary?{temporaryPassword:temporary.password,temporaryExpires:temporary.expires}:{})});
