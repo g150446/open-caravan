@@ -24,6 +24,8 @@ export const tools=[
   inputSchema:{type:'object',properties:{from:date,to:date},required:['from','to'],additionalProperties:false}},
  {name:'plan_appointments',description:'単発の訪問予定をまとめて登録する。既定は dryRun=true（確認だけで登録しない）。NG の曜日・時間帯、同じ患者の同じ日の重複、担当者の時間の重なり、過去日は error になり、error が1件でもあれば1件も登録しない。希望外の曜日や訪問回数との差は warning。備考（effectivePrefs.note）の条件は自動では検査しないので、自分で確かめること。必ず先に dryRun で確認し、結果をユーザーに見せて承認を得てから dryRun=false で登録すること。',
   inputSchema:{type:'object',properties:{dryRun:{type:'boolean',default:true},items:{type:'array',maxItems:300,items:{type:'object',properties:{patientId:{type:'string'},date,startTime:time,endTime:time,staffIds:{type:'array',items:{type:'string'},minItems:1,description:'先頭が担当、2人目以降が同行'},memo:{type:'string'},mark:{type:'string',enum:['','初','往','注']},allowNg:{type:'boolean',description:'ユーザーが NG の枠への登録を明示的に認めたときだけ true'}},required:['patientId','date','startTime','endTime','staffIds'],additionalProperties:false}}},required:['items'],additionalProperties:false}},
+ {name:'change_appointments',description:'登録済みの訪問予定を移動（日付・時刻・担当の変更）または取り消す（最大300件）。id と version は list_patients（appointmentsInMonth / nextAppointment）か list_appointments で得た値を使い、変える項目だけ渡す（省略した項目は今のまま）。取り消しは cancel=true だけを渡す。患者につながった今日以降の予定だけが対象で、繰り返し予定はその回だけ変わる。検査は plan_appointments と同じ（NG・同じ患者の同じ日・担当者の時間の重なり・過去日は error、希望外や訪問回数との差は warning。動かす予定自身とは重ならない）。error が1件でもあれば1件も変えない。既定は dryRun=true。必ず先に dryRun で確認し、元の日時（from）と変更後（to）・取り消す予定を一覧でユーザーに見せて承認を得てから dryRun=false で実行すること。',
+  inputSchema:{type:'object',properties:{dryRun:{type:'boolean',default:true},items:{type:'array',maxItems:300,items:{type:'object',properties:{id:{type:'string'},version:{type:'integer'},cancel:{type:'boolean',enum:[true],description:'取り消すときだけ true（日付・時刻・担当は渡さない）'},date,startTime:time,endTime:time,staffIds:{type:'array',items:{type:'string'},minItems:1,description:'先頭が担当、2人目以降が同行'},allowNg:{type:'boolean',description:'ユーザーが NG の枠への移動を明示的に認めたときだけ true'}},required:['id','version'],additionalProperties:false}}},required:['items'],additionalProperties:false}},
  {name:'update_visit_prefs',description:'患者の希望曜日・NG（患者自身の設定。施設の設定は変えない）や訪問回数を更新する。visitPrefs は丸ごと置き換え。曜日表で表せない条件は visitPrefs.note に書く（200文字まで）。version は list_patients で得た値（競合したら読み直す）。更新前にユーザーの承認を得ること。',
   inputSchema:{type:'object',properties:{patientId:{type:'string'},version:{type:'integer'},visitFrequency:{type:'string',maxLength:40},visitPrefs:{type:'object',properties:{preferred:{type:'array',items:slot},ng:{type:'array',items:slot},note:{type:'string',maxLength:200}},required:['preferred','ng'],additionalProperties:false}},required:['patientId','version'],additionalProperties:false}},
 ] as const;
@@ -36,6 +38,7 @@ export function toolRequest(name:string,args:Args):{method:string;path:string;bo
   case 'list_staff':return {method:'GET',path:'agent/staff'};
   case 'list_appointments':return {method:'GET',path:'agent/appointments'+q({from:args.from,to:args.to})};
   case 'plan_appointments':return {method:'POST',path:'agent/appointments/plan',body:{items:args.items,dryRun:args.dryRun??true}};
+  case 'change_appointments':return {method:'POST',path:'agent/appointments/change',body:{items:args.items,dryRun:args.dryRun??true}};
   case 'update_visit_prefs':{const {patientId,...body}=args;return {method:'PATCH',path:`agent/patients/${encodeURIComponent(String(patientId))}/visit-prefs`,body};}
  }
  throw new Error('不明なツールです: '+name);
@@ -72,7 +75,7 @@ async function main(){
   if(!line.trim())continue;let msg:any;try{msg=JSON.parse(line);}catch{send({jsonrpc:'2.0',id:null,error:{code:-32700,message:'Parse error'}});continue;}
   const {id,method,params}=msg;if(id===undefined)continue; // 通知には返信しない
   try{
-   if(method==='initialize')send({jsonrpc:'2.0',id,result:{protocolVersion:params?.protocolVersion??'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'open-caravan',version:'0.1.0'},instructions:'訪問診療の予定組み用。予定の登録と希望/NGの更新は、必ず内容をユーザーに見せて承認を得てから行う。'}});
+   if(method==='initialize')send({jsonrpc:'2.0',id,result:{protocolVersion:params?.protocolVersion??'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'open-caravan',version:'0.1.0'},instructions:'訪問診療の予定組み用。予定の登録・移動・取り消しと希望/NGの更新は、必ず内容をユーザーに見せて承認を得てから行う。'}});
    else if(method==='ping')send({jsonrpc:'2.0',id,result:{}});
    else if(method==='tools/list')send({jsonrpc:'2.0',id,result:{tools}});
    else if(method==='tools/call'){

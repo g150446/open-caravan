@@ -1,4 +1,4 @@
-// エージェント（Claude Code / Codex）用の API。来月の予定を組むのに要る情報だけを返し、単発予定の一括登録と希望/NGの更新を受け付ける。
+// エージェント（Claude Code / Codex）用の API。来月の予定を組むのに要る情報だけを返し、単発予定の一括登録、登録済みの予定の移動・取り消し、希望/NGの更新を受け付ける。
 // 住所（患者の住所、なければ施設の住所）と施設名・施設の住所は返す。電話・申し送り・モバカルURL・地図の位置・予定メモは返さない。
 import {z} from 'zod';
 import type {Actor,Doc,Env,Row} from './types';
@@ -8,7 +8,7 @@ import {addDays,dateKey,jstDate,nextMonth,timeKey} from '../src/lib/date';
 import {effectivePrefs,prefsSummary,slotLabel,slotOf} from '../src/lib/visitPrefs';
 import {townName} from '../src/lib/address';
 import {commit,decode,get,list,put,bulkPut,revision,snapshot} from './store';
-import {makeAppointment} from './domain';
+import {makeAppointment,remove,type Entry} from './domain';
 import type {VisitPrefs,VisitSlot} from '../src/models';
 
 const same=(a:VisitSlot,b:VisitSlot)=>a.weekday===b.weekday&&a.part===b.part;
@@ -55,10 +55,13 @@ interface Interval {staffIds:string[];start:string;end:string;label:string}
 const overlaps=(a:{start:string;end:string},b:{start:string;end:string})=>a.start<b.end&&b.start<a.end;
 
 // 登録前の確認。error が1件でもあれば登録しない。dryRun でも本登録でも同じ結果になる。
-async function checkPlan(env:Env,actor:Actor,items:PlanItem[]){
- const today=dateKey(new Date()),dates=items.map(i=>i.date).sort();
- const months=[...new Set(dates.map(d=>d.slice(0,7)))],rangeFrom=months[0]+'-01',rangeTo=nextMonth(months[months.length-1]+'-01');
- const [patientsList,facilities,staff,existing]=await Promise.all([list(env.DB,'patients'),list(env.DB,'facilities'),activeStaff(env),list(env.DB,'appointments','AND cancelled=0 AND starts_at>=? AND starts_at<?',[jstDate(rangeFrom).toISOString(),jstDate(rangeTo).toISOString()])]);
+// 予定の移動・取り消しでは、動かす予定（replacing）を既存の予定から外して調べる（今の位置の自分とは重ならず、取り消す分は月の件数から減る）。
+// months・patientIds は、元の日付の月と取り消す患者を訪問回数の確認に加えるためのもの。
+async function checkPlan(env:Env,actor:Actor,items:PlanItem[],opts:{replacing?:Set<string>;months?:string[];patientIds?:string[]}={}){
+ const today=dateKey(new Date());
+ const months=[...new Set([...items.map(i=>i.date.slice(0,7)),...(opts.months??[])])].sort(),rangeFrom=months[0]+'-01',rangeTo=nextMonth(months[months.length-1]+'-01');
+ const [patientsList,facilities,staff,inRange]=await Promise.all([list(env.DB,'patients'),list(env.DB,'facilities'),activeStaff(env),list(env.DB,'appointments','AND cancelled=0 AND starts_at>=? AND starts_at<?',[jstDate(rangeFrom).toISOString(),jstDate(rangeTo).toISOString()])]);
+ const existing=inRange.filter(a=>!opts.replacing?.has(a.id));
  const busy:Interval[]=existing.map(a=>({staffIds:a.staffIds as string[],start:String(a.startsAt),end:String(a.endsAt),label:`既存の予定 ${dateKey(String(a.startsAt))} ${timeKey(String(a.startsAt))}-${timeKey(String(a.endsAt))}`}));
  const booked=new Set(existing.filter(a=>a.patientId).map(a=>a.patientId+'@'+dateKey(String(a.startsAt))));
  const monthly=new Map<string,number>();for(const a of existing)if(a.patientId){const k=a.patientId+'@'+dateKey(String(a.startsAt)).slice(0,7);monthly.set(k,(monthly.get(k)??0)+1);}
@@ -85,7 +88,7 @@ async function checkPlan(env:Env,actor:Actor,items:PlanItem[]){
  });
  // 訪問回数と月内の件数（既存＋今回）の差は警告にとどめる。
  const frequency:{patientId:string;patientName:string;month:string;count:number;visitFrequency:string}[]=[];
- for(const pid of new Set(items.map(i=>i.patientId))){const p=patientsList.find(x=>x.id===pid);const range=p?monthlyRange(String(p.visitFrequency??'')):null;if(!p||!range)continue;
+ for(const pid of new Set([...items.map(i=>i.patientId),...(opts.patientIds??[])])){const p=patientsList.find(x=>x.id===pid);const range=p?monthlyRange(String(p.visitFrequency??'')):null;if(!p||!range)continue;
   for(const month of months){const count=monthly.get(pid+'@'+month)??0;if(count&&(count<range.min||count>range.max))frequency.push({patientId:pid,patientName:String(p.name),month,count,visitFrequency:String(p.visitFrequency)});}}
  return {results,frequency,ok:results.every(r=>!r.errors.length)};
 }
@@ -101,6 +104,60 @@ async function plan(env:Env,actor:Actor,body:Record<string,unknown>){
   try{await commit(env.DB,expected,[bulkPut(env.DB,docs.map(doc=>({kind:'appointments',doc})))],actor.id,'POST_agent_plan',months+':'+docs.length);}
   catch(e){if(attempt===0&&e instanceof ApiError&&e.status===409)continue;throw e;}
   return {...summary,created:docs.length,revision:expected+1,ids:docs.map(d=>d.id)};
+ }
+}
+
+// 登録済みの予定の移動（日付・時刻・担当）と取り消し。患者につながった、今日以降の予定だけ。繰り返し予定はその回だけ変わる。
+const changeItemSchema=z.object({id:z.string().min(1).max(100),version:z.number().int().positive(),cancel:z.literal(true).optional(),date:keySchema.optional(),startTime:timeSchema.optional(),endTime:timeSchema.optional(),staffIds:z.array(z.string().max(100)).min(1).max(20).optional(),allowNg:z.boolean().default(false)})
+ .refine(x=>!x.cancel||[x.date,x.startTime,x.endTime,x.staffIds].every(v=>v===undefined),'取り消す予定には日付・時刻・担当を指定しないでください。')
+ .refine(x=>x.cancel||[x.date,x.startTime,x.endTime,x.staffIds].some(v=>v!==undefined),'変える項目（date, startTime, endTime, staffIds）か cancel を指定してください。');
+const changeSchema=z.object({items:z.array(changeItemSchema).min(1,'変更する予定がありません。').max(300,'一度に変更できるのは300件までです。'),dryRun:z.boolean().default(true)});
+type ChangeItem=z.infer<typeof changeItemSchema>;
+const when=(a:Doc,staff:Doc[])=>({date:dateKey(String(a.startsAt)),startTime:timeKey(String(a.startsAt)),endTime:timeKey(String(a.endsAt)),staff:(a.staffIds as string[]).map(id=>staffName(staff,id))});
+
+async function checkChange(env:Env,actor:Actor,items:ChangeItem[]){
+ const today=dateKey(new Date()),seen=new Set<string>();
+ const [current,patientsList,staff]=await Promise.all([Promise.all(items.map(i=>get(env.DB,i.id,'appointments'))),list(env.DB,'patients'),list(env.DB,'staff')]);
+ const pre=items.map((item,index)=>{
+  const errors:string[]=[],found=current[index],a=found&&!found.cancelled?found:null;
+  if(seen.has(item.id))errors.push('同じ予定が2回含まれています。');seen.add(item.id);
+  if(!a)errors.push('予定が見つかりません（取り消し済みかもしれません）。');
+  else{
+   if(!a.patientId)errors.push('患者につながっていない予定（一般予定）は変更できません。');
+   if(a.version!==item.version)errors.push('予定が変更されています。list_patients か list_appointments で読み直してください。');
+   if(dateKey(String(a.startsAt))<today)errors.push('過去の予定は変更できません。');
+  }
+  return {a,errors};
+ });
+ const usable=pre.filter(x=>x.a?.patientId).map(x=>x.a!);
+ const moves=items.map((item,index)=>({item,index,a:pre[index].a})).filter(x=>!x.item.cancel&&x.a?.patientId);
+ const planItems:PlanItem[]=moves.map(({item,a})=>({patientId:String(a!.patientId),date:item.date??dateKey(String(a!.startsAt)),startTime:item.startTime??timeKey(String(a!.startsAt)),endTime:item.endTime??timeKey(String(a!.endsAt)),staffIds:item.staffIds??(a!.staffIds as string[]),memo:'',mark:'',allowNg:item.allowNg}));
+ const check=await checkPlan(env,actor,planItems,{replacing:new Set(usable.map(a=>a.id)),months:usable.map(a=>dateKey(String(a.startsAt)).slice(0,7)),patientIds:usable.map(a=>String(a.patientId))});
+ const moved=new Map(moves.map((m,i)=>[m.index,{plan:planItems[i],result:check.results[i]}]));
+ const results=items.map((item,index)=>{
+  const {a,errors}=pre[index],m=moved.get(index),p=a?.patientId?patientsList.find(x=>x.id===a.patientId):null;
+  return {index,id:item.id,action:item.cancel?'cancel' as const:'move' as const,patientId:a?.patientId??null,patientName:p?String(p.name??''):null,from:a?when(a,staff):null,
+   to:m?{date:m.plan.date,startTime:m.plan.startTime,endTime:m.plan.endTime,staff:m.result.staff}:null,errors:[...errors,...(m?.result.errors??[])],warnings:m?.result.warnings??[]};
+ });
+ return {results,frequency:check.frequency,ok:results.every(r=>!r.errors.length),current:pre.map(x=>x.a),plans:moved};
+}
+
+async function change(env:Env,actor:Actor,body:Record<string,unknown>){
+ const {items,dryRun}=changeSchema.parse(body);
+ for(let attempt=0;;attempt++){
+  const expected=(await revision(env.DB)).revision,check=await checkChange(env,actor,items);
+  const summary={dryRun,ok:check.ok,errorCount:check.results.filter(r=>r.errors.length).length,warningCount:check.results.filter(r=>r.warnings.length).length,items:check.results,frequencyWarnings:check.frequency};
+  if(dryRun||!check.ok)return {...summary,changed:0};
+  const entries:Entry[]=[],months=new Set<string>();
+  for(const [index,item] of items.entries()){
+   const a=check.current[index]!;months.add(dateKey(String(a.startsAt)).slice(0,7));
+   if(item.cancel){entries.push(...await remove(env.DB,a,'one'));continue;}
+   const to=check.plans.get(index)!.plan;months.add(to.date.slice(0,7));
+   entries.push({kind:'appointments',doc:{...a,startsAt:jstDate(to.date,to.startTime).toISOString(),endsAt:jstDate(to.date,to.endTime).toISOString(),staffIds:to.staffIds,version:a.version+1,exception:!!a.seriesId}});
+  }
+  try{await commit(env.DB,expected,[bulkPut(env.DB,entries)],actor.id,'POST_agent_change',[...months].sort().join(',')+':'+items.length);}
+  catch(e){if(attempt===0&&e instanceof ApiError&&e.status===409)continue;throw e;}
+  return {...summary,changed:items.length,revision:expected+1};
  }
 }
 
@@ -128,5 +185,6 @@ export async function agent(env:Env,actor:Actor,method:string,parts:string[],par
    return {from,to,appointments:items.map(a=>{const p=a.patientId?patientsList.find(x=>x.id===a.patientId)??null:null,f=p?facilities.find(x=>x.id===p.facilityId)??null:null;return {...visit(a,staff),patientId:a.patientId??null,patientName:p?String(p.name??''):null,facilityName:f?String(f.name??''):null,address:p?addressOf(p,f).address:'',title:a.title??''};})};});
  }
  if(resource==='appointments'&&id==='plan'&&!operation&&method==='POST')return plan(env,actor,body??{});
+ if(resource==='appointments'&&id==='change'&&!operation&&method==='POST')return change(env,actor,body??{});
  throw new ApiError(404,'APIがありません。');
 }

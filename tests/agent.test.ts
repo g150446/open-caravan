@@ -105,6 +105,63 @@ test('agent plan: dry run, NG/duplicate/overlap errors, allowNg, atomic commit',
  assert.equal((await f.bearer(secret,'agent/appointments/plan','POST',{items:[]})).res.status,400);
 });
 
+test('agent change: move and cancel existing visits with the same checks, atomically',async t=>{
+ const f=await fixture();t.after(()=>f.db.close());
+ const secret=(await f.call(`staff/${f.agentId}/api-tokens`,'POST',{name:'mac-mcp'})).data.secret;
+ const p1=(await f.mutate('patients','POST',{number:'P1',name:'患者一',address:'東京都千代田区',movacalUrl:'',facilityId:null,visitFrequency:'月2回',visitPrefs:{preferred:[],ng:[{weekday:3,part:'am'}],note:''}})).data.id;
+ const p2=(await f.mutate('patients','POST',{number:'P2',name:'患者二',address:'東京都港区',movacalUrl:'',facilityId:null})).data.id;
+ const mon=weekdayIn(month,1),tue=weekdayIn(month,2),wed=weekdayIn(month,3),thu=weekdayIn(month,4);
+ const make=async(b:any)=>{const r=await f.mutate('appointments','POST',{title:'',memo:'',staffIds:[f.nurseId],...b});assert.equal(r.res.status,200,JSON.stringify(r.data));};
+ await make({patientId:p1,date:mon,startTime:'09:00',endTime:'09:30',memo:'残るメモ'});
+ await make({patientId:p1,date:thu,startTime:'09:00',endTime:'09:30'});
+ await make({patientId:p2,date:tue,startTime:'10:00',endTime:'10:30'});
+ await make({patientId:null,title:'午後休',date:tue,startTime:'13:00',endTime:'18:00'});
+ // 繰り返し予定（毎週月曜、2回）
+ await make({patientId:p2,date:mon,startTime:'11:00',endTime:'11:30',recurrence:{kind:'weekly',interval:1,weekdays:[1],ordinals:[]},endDate:addDays(mon,7)});
+ const appts=async()=>(await f.bearer(secret,`agent/appointments?from=${month}-01&to=${nextMonth(month+'-01')}`)).data.data.appointments as any[];
+ let list=await appts();
+ const a1=list.find(a=>a.patientId===p1&&a.date===mon),a1b=list.find(a=>a.patientId===p1&&a.date===thu),a2=list.find(a=>a.patientId===p2&&a.date===tue),general=list.find(a=>a.title==='午後休'),series=list.find(a=>a.patientId===p2&&a.date===mon);
+ assert(a1&&a1b&&a2&&general&&series?.recurring);
+ const snapshot=()=>JSON.stringify(f.db.raw.prepare("SELECT id,version,data FROM records WHERE kind='appointments' ORDER BY id").all());
+ // dryRun が既定。時刻だけずらすと、自分自身とは重ならない。
+ const before=snapshot();
+ let res=await f.bearer(secret,'agent/appointments/change','POST',{items:[{id:a1.id,version:a1.version,startTime:'09:15',endTime:'09:45'}]});
+ assert.equal(res.res.status,200,JSON.stringify(res.data));assert.equal(res.data.ok,true,JSON.stringify(res.data));assert.equal(res.data.changed,0);assert.equal(snapshot(),before);
+ assert.deepEqual(res.data.items[0].from,{date:mon,startTime:'09:00',endTime:'09:30',staff:['看護師A']});assert.deepEqual(res.data.items[0].to,{date:mon,startTime:'09:15',endTime:'09:45',staff:['看護師A']});assert.equal(res.data.items[0].patientName,'患者一');
+ // error が1件でもあれば何も変えない: NG、担当の重なり、同じ日の重複、一般予定、古い version、同じ予定2回。
+ res=await f.bearer(secret,'agent/appointments/change','POST',{dryRun:false,items:[
+  {id:a1.id,version:a1.version,date:wed},
+  {id:a2.id,version:a2.version,startTime:'13:30',endTime:'14:00'},
+  {id:a1b.id,version:a1b.version,date:wed,startTime:'15:00',endTime:'15:30'},
+  {id:general.id,version:general.version,cancel:true},
+  {id:series.id,version:series.version+1,startTime:'12:00',endTime:'12:30'},
+  {id:a2.id,version:a2.version,cancel:true}]});
+ assert.equal(res.data.ok,false);assert.equal(res.data.changed,0);assert.equal(snapshot(),before);
+ const errs=res.data.items.map((i:any)=>i.errors.join());
+ assert.match(errs[0],/NG/);assert.match(errs[1],/重なって/);assert.match(errs[2],/同じ日/);assert.match(errs[3],/一般予定/);assert.match(errs[4],/読み直して/);assert.match(errs[5],/2回/);
+ // allowNg なら警告。入力の誤りは 400。
+ res=await f.bearer(secret,'agent/appointments/change','POST',{items:[{id:a1.id,version:a1.version,date:wed,allowNg:true}]});assert.equal(res.data.ok,true);assert.match(res.data.items[0].warnings.join(),/NG/);
+ assert.equal((await f.bearer(secret,'agent/appointments/change','POST',{items:[{id:a1.id,version:a1.version}]})).res.status,400);
+ assert.equal((await f.bearer(secret,'agent/appointments/change','POST',{items:[{id:a1.id,version:a1.version,cancel:true,date:wed}]})).res.status,400);
+ // 本登録: 移動（同じ日に入れ替え）、繰り返しの回の移動、取り消し。
+ res=await f.bearer(secret,'agent/appointments/change','POST',{dryRun:false,items:[
+  {id:a1.id,version:a1.version,date:tue,startTime:'09:00',endTime:'09:30'},
+  {id:series.id,version:series.version,startTime:'14:00',endTime:'14:30'},
+  {id:a1b.id,version:a1b.version,cancel:true}]});
+ assert.equal(res.data.ok,true,JSON.stringify(res.data));assert.equal(res.data.changed,3);
+ // 患者一は月2回 → 取り消しで1回になり、警告が出ている。
+ assert.deepEqual(res.data.frequencyWarnings.map((w:any)=>[w.patientName,w.count]),[['患者一',1]]);
+ const moved=(await f.call(`appointments/${a1.id}`)).data.data.appointment;assert.equal(dateKey(moved.startsAt),tue);assert.equal(moved.version,a1.version+1);assert.equal(moved.memo,'残るメモ');assert.equal(moved.patientId,p1);
+ const occ=(await f.call(`appointments/${series.id}`)).data.data.appointment;assert.equal(occ.exception,true);assert(occ.seriesId);
+ assert.equal((await f.call(`appointments/${a1b.id}`)).res.status,404);
+ list=await appts();assert.equal(list.filter(a=>a.patientId===p2&&a.recurring).length,2);assert(list.some(a=>a.id===series.id&&a.startTime==='14:00'));
+ assert.equal(f.db.raw.prepare("SELECT actor_id FROM audit WHERE action='POST_agent_change'").get().actor_id,f.agentId);
+ // 過去の予定は変えられない。
+ f.db.raw.prepare("UPDATE records SET starts_at=? WHERE id=?").run(new Date(Date.now()-3*86400000).toISOString(),a2.id);
+ const raw=JSON.parse(f.db.raw.prepare('SELECT data FROM records WHERE id=?').get(a2.id).data);raw.startsAt=new Date(Date.now()-3*86400000).toISOString();f.db.raw.prepare('UPDATE records SET data=? WHERE id=?').run(JSON.stringify(raw),a2.id);
+ res=await f.bearer(secret,'agent/appointments/change','POST',{items:[{id:a2.id,version:a2.version,cancel:true}]});assert.match(res.data.items[0].errors.join(),/過去/);
+});
+
 test('agent visit-prefs update checks version and validation',async t=>{
  const f=await fixture();t.after(()=>f.db.close());
  const secret=(await f.call(`staff/${f.agentId}/api-tokens`,'POST',{name:'mac-mcp'})).data.secret;
@@ -128,5 +185,6 @@ test('MCP tools map to agent API requests',()=>{
  assert.deepEqual(toolRequest('list_staff',{}),{method:'GET',path:'agent/staff'});
  assert.deepEqual(toolRequest('list_appointments',{from:'2026-12-01',to:'2027-01-01'}),{method:'GET',path:'agent/appointments?from=2026-12-01&to=2027-01-01'});
  assert.deepEqual(toolRequest('plan_appointments',{items:[]}),{method:'POST',path:'agent/appointments/plan',body:{items:[],dryRun:true}});
+ assert.deepEqual(toolRequest('change_appointments',{items:[{id:'x',version:1,cancel:true}]}),{method:'POST',path:'agent/appointments/change',body:{items:[{id:'x',version:1,cancel:true}],dryRun:true}});
  assert.deepEqual(toolRequest('update_visit_prefs',{patientId:'a/b',visitFrequency:'月1回',version:3}),{method:'PATCH',path:'agent/patients/a%2Fb/visit-prefs',body:{visitFrequency:'月1回',version:3}});
 });
