@@ -96,6 +96,18 @@ test('patient visit frequency persists, legacy defaults and CSV updates preserve
  assert.equal((await f.call('patients','POST',{number:'LEGACY',name:'架空',address:'',movacalUrl:'',facilityId:null,revision:rev})).res.status,200);
  assert.equal((await f.call('bootstrap')).data.data.patients.find((x:any)=>x.number==='LEGACY').visitFrequency,'');f.db.close();
 });
+test('patient bank transfer status persists, defaults to not submitted and survives legacy saves and CSV updates',async()=>{
+ const f=fixture();await f.initialize();const input={number:'BANK001',name:'架空患者',kana:'',address:'',movacalUrl:'',handover:'',facilityId:null};
+ assert.equal((await f.mutate('patients','POST',input)).res.status,200);
+ let p=(await f.call('bootstrap')).data.data.patients[0];assert.equal(p.bankTransfer,'NOT_SUBMITTED');
+ assert.equal((await f.mutate('patients/'+p.id,'PATCH',{...input,version:p.version,bankTransfer:'IN_PROGRESS'})).res.status,200);
+ p=(await f.call('bootstrap')).data.data.patients[0];assert.equal(p.bankTransfer,'IN_PROGRESS');
+ assert.equal((await f.mutate('patients/'+p.id,'PATCH',{...input,version:p.version})).res.status,200);assert.equal((await f.call('bootstrap')).data.data.patients[0].bankTransfer,'IN_PROGRESS');
+ const r=await f.call('imports/patients/start','POST',{revision:f.revision});const id=r.data.id;
+ await f.call('imports/patients/preview','POST',{id,chunk:0,rows:[['BANK001','架空患者','','','','','']]});
+ assert.equal((await f.call('imports/patients/commit','POST',{id})).res.status,200);assert.equal((await f.call('bootstrap')).data.data.patients[0].bankTransfer,'IN_PROGRESS');
+ p=(await f.call('bootstrap')).data.data.patients[0];const rev=(await f.call('changes')).data.revision;assert.equal((await f.call('patients/'+p.id,'PATCH',{...input,version:p.version,bankTransfer:'DONE',revision:rev})).res.status,400);f.db.close();
+});
 test('facility display color is saved, validated and returned by bootstrap',async()=>{const f=fixture();await f.initialize();let r=await f.mutate('facilities','POST',{name:'色テスト施設',address:'',color:'#1f6feb'});assert.equal(r.res.status,200,JSON.stringify(r.data));const id=r.data.id;let b=(await f.call('bootstrap')).data.data;let fac=b.facilities.find((x:any)=>x.id===id);assert.equal(fac.color,'#1f6feb');r=await f.mutate('facilities/'+id,'PATCH',{name:'色テスト施設',address:'',color:'#d6336c',version:fac.version});assert.equal(r.res.status,200,JSON.stringify(r.data));b=(await f.call('bootstrap')).data.data;assert.equal(b.facilities.find((x:any)=>x.id===id).color,'#d6336c');r=await f.mutate('facilities','POST',{name:'不正色',address:'',color:'red'});assert.equal(r.res.status,400);f.db.close();});
 test('visit marks are saved on the chosen occurrence only and validated',async()=>{const f=fixture();const admin=await f.initialize();await f.mutate('patients','POST',{number:'M001',name:'マーク患者',address:'',movacalUrl:'',facilityId:null,handover:''});let b=(await f.call('bootstrap')).data.data;const p=b.patients[0];const day=addDays(weekStart(dateKey(new Date())),7);
 let r=await f.mutate('appointments','POST',{patientId:p.id,title:'',date:day,startTime:'09:00',endTime:'09:30',staffIds:[admin.id],memo:'',mark:'初',recurrence:{kind:'weekly',interval:1,weekdays:[1],ordinals:[]},endDate:addDays(day,14)});assert.equal(r.res.status,200,JSON.stringify(r.data));

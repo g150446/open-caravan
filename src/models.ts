@@ -1,5 +1,6 @@
 import type {Recurrence} from './lib/date';
 import type {ShiftPattern,WorkSystem} from './lib/attendance';
+import type {BankTransferStatus} from './lib/bankTransfer';
 export interface Staff {id:string;version:number;login:string;name:string;kana?:string;profession:string;color:string;role:'ADMIN'|'STAFF';active:boolean;deleted?:boolean;mustChangePassword?:boolean;temporaryExpires?:string;workSystem?:WorkSystem;slackUserId?:string;canMonitor?:boolean;}
 // 診察希望日・NG: 曜日（0=日〜6=土）と午前／午後の組み合わせで登録する。
 export type DayPart='am'|'pm';export interface VisitSlot {weekday:number;part:DayPart;}
@@ -9,7 +10,7 @@ export interface Organization {id:string;version:number;name:string;kana?:string
 export interface Pharmacy extends Organization {phone:string;fax:string;openDays:number[];holidayClosed:boolean;hours:string;note:string;}
 export interface Facility extends Organization {location?:string;color?:string;visitPrefs?:VisitPrefs;pharmacyId?:string|null;}
 export interface PatientPhoneContact {label:string;phone:string;}
-export interface Patient {id:string;version:number;number:string;name:string;kana:string;address:string;movacalUrl:string;handover:string;phoneContacts?:PatientPhoneContact[];visitFrequency?:string;facilityId:string|null;location?:string;active:boolean;visitPrefs?:VisitPrefs;pharmacyId?:string|null;nursingStationId?:string|null;careSupportOfficeId?:string|null;}
+export interface Patient {id:string;version:number;number:string;name:string;kana:string;address:string;movacalUrl:string;handover:string;phoneContacts?:PatientPhoneContact[];visitFrequency?:string;bankTransfer?:BankTransferStatus;facilityId:string|null;location?:string;active:boolean;visitPrefs?:VisitPrefs;pharmacyId?:string|null;nursingStationId?:string|null;careSupportOfficeId?:string|null;}
 // 予定に付けるマーク（クロスログのアイコンと同じ意味）: 初=初診, 往=往診, 注=注射予定
 export const visitMarks=['初','往','注'] as const;export type VisitMark=typeof visitMarks[number]|'';
 export interface Appointment {id:string;version:number;patientId:string|null;title:string;staffIds:string[];startsAt:string;endsAt:string;memo:string;mark?:VisitMark;seriesId:string|null;occurrenceDate:string|null;exception:boolean;cancelled:boolean;}
