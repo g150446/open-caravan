@@ -176,6 +176,104 @@ test('agent visit-prefs update checks version and validation',async t=>{
  assert.equal(f.db.raw.prepare("SELECT actor_id FROM audit WHERE action='PATCH_patients_visit-prefs'").get().actor_id,f.agentId);
 });
 
+test('agent shifts: read with existing tokens and preview and save with a scoped token',async t=>{
+ const f=await fixture();t.after(()=>f.db.close());
+ const tokenPath=`staff/${f.agentId}/api-tokens`;
+ const reader=(await f.call(tokenPath,'POST',{name:'reader'})).data;
+ const writer=(await f.call(tokenPath,'POST',{name:'writer',canWriteShifts:true})).data;
+ assert.equal(reader.token.canWriteShifts,false);
+ assert.equal(writer.token.canWriteShifts,true);
+ const listed=(await f.call(tokenPath)).data.tokens;
+ assert.deepEqual(Object.fromEntries(listed.map((token:any)=>[token.name,token.canWriteShifts])),{reader:false,writer:true});
+
+ const day=month+'-03',staffId=f.nurseId;
+ const original={staffId,day,kind:'WORK',start:'08:00',end:'17:00',breakMinutes:60,note:'引き継ぎ',version:0};
+ const remove={staffId,day:month+'-04',version:1};
+ assert.equal((await f.call('shifts','POST',{month,items:[original,{...remove,kind:'OFF',version:0}],oncall:[{staffId,day,on:true}]})).res.status,200);
+ assert.equal((await f.call('shifts/confirm','POST',{month})).res.status,200);
+ const read=()=>f.bearer(reader.secret,`agent/shifts?month=${month}&staffId=${staffId}`);
+ const before=await read();
+ assert.equal(before.res.status,200);
+ assert.deepEqual(before.data.staff,[{id:staffId,name:'看護師A',profession:'看護師'}]);
+ assert.equal(before.data.shifts.length,2);
+ assert.equal(before.data.shiftPatterns[0].code,'日');
+ assert.equal(before.data.confirmed.by,f.admin.id);
+ assert.deepEqual(before.data.oncall,[{staffId,day}]);
+ assert.equal((await f.bearer(reader.secret,'agent/shifts?month=2026-13')).res.status,400);
+ assert.equal((await f.bearer(reader.secret,`agent/shifts?month=${month}&staffId=missing`)).res.status,404);
+
+ const change=(body:unknown,token=writer.secret)=>f.bearer(token,'agent/shifts/change','POST',body);
+ const edited={...original,start:'09:00',end:'18:00',version:1};
+ const newCell={staffId,day:month+'-05',kind:'PAID_LEAVE',version:0};
+ const request={month,items:[edited,newCell],remove:[remove],oncall:[{staffId,day,on:false},{staffId,day:newCell.day,on:true}]};
+ assert.equal((await change(request,reader.secret)).res.status,403);
+ assert.equal((await change({...request,dryRun:false})).res.status,400);
+ const preview=await change(request);
+ assert.equal(preview.res.status,200,JSON.stringify(preview.data));
+ assert.equal(preview.data.dryRun,true);
+ assert.equal(preview.data.confirmed.by,f.admin.id);
+ const diff=preview.data.changes.find((i:any)=>i.day===day);
+ assert.equal(diff.staffName,'看護師A');
+ assert.equal(diff.before.shift.start,'08:00');
+ assert.equal(diff.after.shift.start,'09:00');
+ assert.equal(diff.after.shift.note,'引き継ぎ');
+ assert.equal(diff.before.oncall,true);
+ assert.equal(diff.after.oncall,false);
+ assert.equal(preview.data.changes.find((i:any)=>i.day===remove.day).after.shift,null);
+ assert.deepEqual((await read()).data,before.data);
+ assert.equal(f.db.raw.prepare("SELECT count(*) AS count FROM audit WHERE action='SHIFTS_CHANGED_AFTER_CONFIRM'").get().count,0);
+
+ const save={...request,dryRun:false,previewToken:preview.data.previewToken};
+ const second=(await f.call(tokenPath,'POST',{name:'second-writer',canWriteShifts:true})).data;
+ assert.equal((await change(save,second.secret)).res.status,409);
+ assert.equal((await change({...save,items:[{...edited,note:'別の変更'},newCell]})).res.status,409);
+ assert.deepEqual((await read()).data,before.data);
+ const saved=await change(save);
+ assert.equal(saved.res.status,200,JSON.stringify(saved.data));
+ assert.equal(saved.data.dryRun,false);
+ assert.equal((await change(save)).res.status,409);
+ const after=(await f.call(`shifts?month=${month}`)).data;
+ assert.deepEqual(after.shifts.map((s:any)=>[s.day,s.kind,s.version]).sort(),[[day,'WORK',2],[newCell.day,'PAID_LEAVE',1]]);
+ assert.deepEqual(after.oncall,[{staffId,day:newCell.day}]);
+ assert.equal(f.db.raw.prepare("SELECT actor_id FROM audit WHERE action='SHIFTS_CHANGED_AFTER_CONFIRM'").get().actor_id,f.agentId);
+});
+
+test('agent shifts: invalid batches and changes after preview leave the batch unapplied',async t=>{
+ const f=await fixture();t.after(()=>f.db.close());
+ const {secret}=(await f.call(`staff/${f.agentId}/api-tokens`,'POST',{name:'writer',canWriteShifts:true})).data;
+ const change=(body:unknown)=>f.bearer(secret,'agent/shifts/change','POST',body);
+ const item={staffId:f.nurseId,day:month+'-03',kind:'LEGAL_OFF',version:0};
+ const duty={staffId:f.nurseId,day:month+'-04',on:true};
+ const request={month,items:[item],oncall:[duty]};
+ const preview=async()=>{const result=await change(request);assert.equal(result.res.status,200,JSON.stringify(result.data));return result.data.previewToken;};
+ const save=(previewToken:string)=>change({...request,dryRun:false,previewToken});
+ assert.equal((await change({month,items:[item,{...item,day:month+'-32'}]})).res.status,400);
+ assert.equal((await change({month,items:[item,item]})).res.status,400);
+ assert.equal((await change({month,items:[item],oncall:[duty,duty]})).res.status,400);
+ assert.equal((await change({month,items:[item,{...item,day:nextMonth(month+'-01')}]})).res.status,400);
+
+ const beforeConfirmation=await preview();
+ assert.equal((await f.call('shifts/confirm','POST',{month})).res.status,200);
+ assert.equal((await save(beforeConfirmation)).res.status,409);
+ const beforeDutyEdit=await preview();
+ assert.equal((await f.call('shifts','POST',{month,oncall:[duty]})).res.status,200);
+ assert.equal((await save(beforeDutyEdit)).res.status,409);
+ assert.equal((await f.call('shifts','POST',{month,oncall:[{...duty,on:false}]})).res.status,200);
+
+ const beforeRace=await preview();
+ const batch=f.db.batch.bind(f.db);
+ f.db.batch=async statements=>{
+  f.db.batch=batch;
+  f.db.raw.prepare('INSERT INTO oncall_duties(staff_id,day,created_by,created_at) VALUES(?,?,?,?)').run(duty.staffId,duty.day,f.admin.id,new Date().toISOString());
+  return batch(statements);
+ };
+ assert.equal((await save(beforeRace)).res.status,409);
+ const after=(await f.call(`shifts?month=${month}`)).data;
+ assert.deepEqual(after.shifts,[]);
+ assert.deepEqual(after.oncall,[{staffId:duty.staffId,day:duty.day}]);
+ assert.equal(f.db.raw.prepare('SELECT count(*) AS count FROM audit WHERE actor_id=? AND action=?').get(f.agentId,'SHIFTS_CHANGED_AFTER_CONFIRM').count,0);
+});
+
 test('monthlyRange reads visit frequency labels',()=>{
  assert.deepEqual(monthlyRange('月2回'),{min:2,max:2});assert.deepEqual(monthlyRange('月２回'),{min:2,max:2});assert.deepEqual(monthlyRange('週1回'),{min:4,max:5});assert.deepEqual(monthlyRange('隔週'),{min:2,max:3});assert.equal(monthlyRange(''),null);
 });
@@ -183,6 +281,8 @@ test('monthlyRange reads visit frequency labels',()=>{
 test('MCP tools map to agent API requests',()=>{
  assert.deepEqual(toolRequest('list_patients',{month:'2026-12'}),{method:'GET',path:'agent/patients?month=2026-12'});
  assert.deepEqual(toolRequest('list_staff',{}),{method:'GET',path:'agent/staff'});
+ assert.deepEqual(toolRequest('list_shifts',{month:'2026-12',staffId:'a/b'}),{method:'GET',path:'agent/shifts?month=2026-12&staffId=a%2Fb'});
+ assert.deepEqual(toolRequest('change_shifts',{month:'2026-12',items:[]}),{method:'POST',path:'agent/shifts/change',body:{month:'2026-12',items:[],dryRun:true}});
  assert.deepEqual(toolRequest('list_appointments',{from:'2026-12-01',to:'2027-01-01'}),{method:'GET',path:'agent/appointments?from=2026-12-01&to=2027-01-01'});
  assert.deepEqual(toolRequest('plan_appointments',{items:[]}),{method:'POST',path:'agent/appointments/plan',body:{items:[],dryRun:true}});
  assert.deepEqual(toolRequest('change_appointments',{items:[{id:'x',version:1,cancel:true}]}),{method:'POST',path:'agent/appointments/change',body:{items:[{id:'x',version:1,cancel:true}],dryRun:true}});

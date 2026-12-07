@@ -80,20 +80,21 @@ export function CertificateSection({staffId,active,api}:{staffId:string;active:b
   {active?<div className="issue-row"><input value={name} placeholder="端末名（例: tanaka-iphone）" maxLength={63} aria-label="端末名" onChange={e=>N(e.target.value.trim().toLowerCase())}/><button type="button" className="primary" disabled={busy||!name} onClick={issue}>{busy?'処理中…':'証明書を発行'}</button></div>:<p className="hint">無効なアカウントには発行できません。無効にすると、そのスタッフの証明書はすべて失効します。</p>}
  </fieldset>;
 }
-interface ApiToken {id:string;name:string;created_at:string;expires_at:string;last_used_at:string|null;revoked_at:string|null;}
+interface ApiToken {id:string;name:string;created_at:string;expires_at:string;last_used_at:string|null;revoked_at:string|null;canWriteShifts:boolean;}
 // Claude Code / Codex のローカル MCP サーバー用のトークン。/api/agent/* だけに使え、平文は発行時に1回だけ表示する。
 export function ApiTokenSection({staffId,active,api}:{staffId:string;active:boolean;api:Api}){
  const [list,L]=useState<ApiToken[]|null>(null),[name,N]=useState(''),[busy,B]=useState(false),[error,E]=useState(''),[issued,I]=useState<{name:string;secret:string}|null>(null),[confirming,C]=useState('');
+ const [canWriteShifts,setCanWriteShifts]=useState(false);
  const load=async()=>{try{L((await api(`staff/${staffId}/api-tokens`)).tokens);}catch(e){E((e as Error).message);}};
- useEffect(()=>{load();},[staffId]);
+ useEffect(()=>{setCanWriteShifts(false);load();},[staffId]);
  const day=(iso:string)=>new Date(iso).toLocaleDateString('ja-JP',{timeZone:'Asia/Tokyo'});
- async function issue(){if(!/^[a-z0-9][a-z0-9-]{0,62}$/.test(name)){E('トークン名は英小文字・数字・ハイフンで入力してください（例: mac-mcp）。');return;}B(true);E('');I(null);try{const r=await api(`staff/${staffId}/api-tokens`,'POST',{name});I({name,secret:r.secret});N('');await load();}catch(e){E((e as Error).message);}finally{B(false);}}
+ async function issue(){if(!/^[a-z0-9][a-z0-9-]{0,62}$/.test(name)){E('トークン名は英小文字・数字・ハイフンで入力してください（例: mac-mcp）。');return;}B(true);E('');I(null);try{const r=await api(`staff/${staffId}/api-tokens`,'POST',{name,canWriteShifts});I({name,secret:r.secret});N('');setCanWriteShifts(false);await load();}catch(e){E((e as Error).message);}finally{B(false);}}
  async function revoke(id:string){if(confirming!==id){C(id);return;}B(true);E('');C('');try{await api(`staff/${staffId}/api-tokens/${id}`,'DELETE');await load();}catch(e){E((e as Error).message);}finally{B(false);}}
  const expired=(t:ApiToken)=>Date.parse(t.expires_at)<=Date.now();
  return <fieldset className="certificates"><legend>APIトークン（Claude Code / Codex）</legend>{error&&<p className="error" role="alert">{error}</p>}
-  {issued&&<div className="issued" role="status"><strong>{issued.name} を発行しました。</strong><p>.env.mcp の CARAVAN_TOKEN に設定してください（この画面を閉じると二度と表示しません）</p><div className="password-row"><code>{issued.secret}</code><button type="button" onClick={()=>navigator.clipboard?.writeText(issued.secret)}>コピー</button></div><p className="hint">使えるのは予定組み用の API だけで、端末証明書も必要です。このスタッフとして予定の登録と希望・NGの変更ができます。</p></div>}
-  {list===null?<p className="hint">読み込み中…</p>:list.length===0?<p className="hint">発行したトークンはありません。</p>:<ul className="certificate-list">{list.map(t=><li key={t.id} className={t.revoked_at||expired(t)?'revoked':''}><span><strong>{t.name}</strong><small>{t.revoked_at?'失効済み':expired(t)?'期限切れ':`期限 ${day(t.expires_at)}${t.last_used_at?`・最終利用 ${day(t.last_used_at)}`:''}`}</small></span>{!t.revoked_at&&!expired(t)&&<button type="button" className="danger" disabled={busy} onClick={()=>revoke(t.id)}>{confirming===t.id?'本当に失効する':'失効'}</button>}</li>)}</ul>}
-  {active?<div className="issue-row"><input value={name} placeholder="トークン名（例: mac-mcp）" maxLength={63} aria-label="トークン名" onChange={e=>N(e.target.value.trim().toLowerCase())}/><button type="button" className="primary" disabled={busy||!name} onClick={issue}>{busy?'処理中…':'トークンを発行（90日）'}</button></div>:<p className="hint">無効なアカウントには発行できません。無効にすると、そのスタッフのトークンはすべて失効します。</p>}
+  {issued&&<div className="issued" role="status"><strong>{issued.name} を発行しました。</strong><p>.env.mcp の CARAVAN_TOKEN に設定してください（この画面を閉じると二度と表示しません）</p><div className="password-row"><code>{issued.secret}</code><button type="button" onClick={()=>navigator.clipboard?.writeText(issued.secret)}>コピー</button></div><p className="hint">MCPで使うには端末証明書も必要です。変更はこのスタッフの名前で記録されます。</p></div>}
+  {list===null?<p className="hint">読み込み中…</p>:list.length===0?<p className="hint">発行したトークンはありません。</p>:<ul className="certificate-list">{list.map(t=><li key={t.id} className={t.revoked_at||expired(t)?'revoked':''}><span><strong>{t.name}</strong><small>{t.revoked_at?'失効済み':expired(t)?'期限切れ':`期限 ${day(t.expires_at)}${t.last_used_at?`・最終利用 ${day(t.last_used_at)}`:''}`}</small><small>{t.canWriteShifts?'勤務予定の修正可':'勤務予定の閲覧のみ'}</small></span>{!t.revoked_at&&!expired(t)&&<button type="button" className="danger" disabled={busy} onClick={()=>revoke(t.id)}>{confirming===t.id?'本当に失効する':'失効'}</button>}</li>)}</ul>}
+  {active?<><label><input type="checkbox" checked={canWriteShifts} disabled={busy} onChange={e=>setCanWriteShifts(e.target.checked)}/>勤務予定の修正を許可</label><div className="issue-row"><input value={name} placeholder="トークン名（例: mac-mcp）" maxLength={63} aria-label="トークン名" onChange={e=>N(e.target.value.trim().toLowerCase())}/><button type="button" className="primary" disabled={busy||!name} onClick={issue}>{busy?'処理中…':'トークンを発行（90日）'}</button></div></>:<p className="hint">無効なアカウントには発行できません。無効にすると、そのスタッフのトークンはすべて失効します。</p>}
  </fieldset>;
 }
 // 仮パスワードを1回だけ表示する。閉じると二度と表示しない。

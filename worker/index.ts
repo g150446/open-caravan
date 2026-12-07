@@ -30,7 +30,7 @@ function version(doc:Doc,b:Record<string,unknown>){assert(b.version===doc.versio
 async function api(req:Request,env:Env,url:URL):Promise<Response>{
  const [resource,id,operation,...rest]=url.pathname.slice(5).split('/');const method=req.method;
  // エージェント用 API は Bearer トークンだけで認証する（Cookie・CSRF は使わない）。端末証明書の確認は fetch() で済んでいる。
- if(resource==='agent'){const {staff}=await authenticateAgent(req,env);return json(await agent(env,staff,method,[id,operation,...rest].filter(x=>x!==undefined),url.searchParams,method==='GET'?null:await bodyOf(req)));}
+ if(resource==='agent'){const {staff,token}=await authenticateAgent(req,env);return json(await agent(env,staff,token,method,[id,operation,...rest].filter(x=>x!==undefined),url.searchParams,method==='GET'?null:await bodyOf(req)));}
  const certificateRoute=resource==='staff'&&!!id&&operation==='certificates'&&rest.length<=1,tokenRoute=resource==='staff'&&!!id&&operation==='api-tokens'&&rest.length<=1,geoRoute=resource==='geo';assert(!rest.length||certificateRoute||tokenRoute||geoRoute,404,'APIがありません。');
  if(resource==='health'){assert(method==='GET',405,'操作できません。');await revision(env.DB);return json({status:'ok'});}
  if(resource==='auth'&&id==='login'&&method==='POST'){const r=await login(req,env,await bodyOf(req));return json(r.body,200,{'Set-Cookie':r.cookie});}

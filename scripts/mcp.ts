@@ -16,10 +16,22 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 
 const slot={type:'object',properties:{weekday:{type:'integer',minimum:0,maximum:6,description:'0=日〜6=土'},part:{type:'string',enum:['am','pm'],description:'am=午前（12:00より前に開始）, pm=午後'}},required:['weekday','part'],additionalProperties:false};
 const date={type:'string',pattern:'^\\d{4}-\\d{2}-\\d{2}$'},time={type:'string',pattern:'^\\d{2}:\\d{2}$'};
+const shiftMonth={type:'string',pattern:'^\\d{4}-(0[1-9]|1[0-2])$'};
+const shiftStaffId={type:'string',minLength:1,maxLength:100};
+const shiftCell={staffId:shiftStaffId,day:date};
+const shiftVersion={type:'integer',minimum:0,description:'list_shifts で得た version。空のセルは 0'};
+const optionalShiftTime={...time,type:['string','null']};
 export const tools=[
  {name:'list_patients',description:'有効な患者の一覧。名前、居宅／施設、施設（名前・住所）、住所（address。患者の住所がなければ施設の住所。訪問の順番や移動を考えるのに使う）、訪問回数（例: 月2回）、希望曜日とNG（曜日×午前/午後。effectivePrefs が施設の設定と合わせた実際に使う値）、前回の訪問（lastVisit）、次回の予定（nextAppointment）、指定月の予定（appointmentsInMonth）を返す。日時はすべて日本時間。effectivePrefs.note（施設と患者の備考）は曜日表で表せない条件なので、予定を組むときに必ず守り、守れない場合はユーザーに確認すること。',
   inputSchema:{type:'object',properties:{month:{type:'string',pattern:'^\\d{4}-\\d{2}$',description:'YYYY-MM。省略時は来月'}},additionalProperties:false}},
  {name:'list_staff',description:'予定の担当にできる有効なスタッフ（id, name, profession）。',inputSchema:{type:'object',properties:{},additionalProperties:false}},
+ {name:'list_shifts',description:'指定月の勤務予定表。勤務、休日、法定休日、有休、オンコール当番、月の確定状態、勤務パターンを返す。staffId を省略すると有効な全スタッフが対象。shifts にないセルは未設定。日時は日本時間。',
+  inputSchema:{type:'object',properties:{month:shiftMonth,staffId:shiftStaffId},required:['month'],additionalProperties:false}},
+ {name:'change_shifts',description:'勤務予定表を修正する（同じ月の登録・修正・削除・当番変更を合計40件まで）。勤務予定の修正が許可されたAPIトークンが必要。items は勤務セルを上書きするため、既存の時刻・休憩・備考など残したい値も渡す。勤務は開始・終了時刻を指定。remove は勤務セルを未設定に戻し、oncall はオンコール当番の付け外し。先に dryRun=true（既定）で変更前後と確定状態を取得し、ユーザーに提示して承認を得る。同じ変更内容と previewToken を dryRun=false で送って一括保存する。競合した場合は読み直して再確認する。',
+  inputSchema:{type:'object',properties:{month:shiftMonth,dryRun:{type:'boolean',default:true},previewToken:{type:'string',pattern:'^[a-f0-9]{64}$'},
+   items:{type:'array',maxItems:40,items:{type:'object',properties:{...shiftCell,version:shiftVersion,kind:{type:'string',enum:['WORK','OFF','LEGAL_OFF','PAID_LEAVE']},pattern:{type:['string','null'],maxLength:10},start:optionalShiftTime,end:optionalShiftTime,breakMinutes:{type:'integer',minimum:0,maximum:600},note:{type:'string',maxLength:200}},required:['staffId','day','version','kind'],additionalProperties:false}},
+   remove:{type:'array',maxItems:40,items:{type:'object',properties:{...shiftCell,version:{type:'integer',minimum:1}},required:['staffId','day','version'],additionalProperties:false}},
+   oncall:{type:'array',maxItems:40,items:{type:'object',properties:{...shiftCell,on:{type:'boolean'}},required:['staffId','day','on'],additionalProperties:false}}},required:['month'],additionalProperties:false}},
  {name:'list_appointments',description:'期間内のすべての予定（患者のない一般予定も含む）。担当者の空き時間を調べるのに使う。期間は最大62日、to は含まない。',
   inputSchema:{type:'object',properties:{from:date,to:date},required:['from','to'],additionalProperties:false}},
  {name:'plan_appointments',description:'単発の訪問予定をまとめて登録する。既定は dryRun=true（確認だけで登録しない）。NG の曜日・時間帯、同じ患者の同じ日の重複、担当者の時間の重なり、過去日は error になり、error が1件でもあれば1件も登録しない。希望外の曜日や訪問回数との差は warning。備考（effectivePrefs.note）の条件は自動では検査しないので、自分で確かめること。必ず先に dryRun で確認し、結果をユーザーに見せて承認を得てから dryRun=false で登録すること。',
@@ -36,6 +48,8 @@ export function toolRequest(name:string,args:Args):{method:string;path:string;bo
  switch(name){
   case 'list_patients':return {method:'GET',path:'agent/patients'+q({month:args.month})};
   case 'list_staff':return {method:'GET',path:'agent/staff'};
+  case 'list_shifts':return {method:'GET',path:'agent/shifts'+q({month:args.month,staffId:args.staffId})};
+  case 'change_shifts':return {method:'POST',path:'agent/shifts/change',body:{...args,dryRun:args.dryRun??true}};
   case 'list_appointments':return {method:'GET',path:'agent/appointments'+q({from:args.from,to:args.to})};
   case 'plan_appointments':return {method:'POST',path:'agent/appointments/plan',body:{items:args.items,dryRun:args.dryRun??true}};
   case 'change_appointments':return {method:'POST',path:'agent/appointments/change',body:{items:args.items,dryRun:args.dryRun??true}};
@@ -75,7 +89,7 @@ async function main(){
   if(!line.trim())continue;let msg:any;try{msg=JSON.parse(line);}catch{send({jsonrpc:'2.0',id:null,error:{code:-32700,message:'Parse error'}});continue;}
   const {id,method,params}=msg;if(id===undefined)continue; // 通知には返信しない
   try{
-   if(method==='initialize')send({jsonrpc:'2.0',id,result:{protocolVersion:params?.protocolVersion??'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'open-caravan',version:'0.1.0'},instructions:'訪問診療の予定組み用。予定の登録・移動・取り消しと希望/NGの更新は、必ず内容をユーザーに見せて承認を得てから行う。'}});
+   if(method==='initialize')send({jsonrpc:'2.0',id,result:{protocolVersion:params?.protocolVersion??'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'open-caravan',version:'0.1.0'},instructions:'訪問診療の予定組みとスタッフの勤務予定を扱う。訪問予定の登録・移動・取り消し、希望/NGの更新、勤務予定の修正は、必ず内容をユーザーに見せて承認を得てから行う。'}});
    else if(method==='ping')send({jsonrpc:'2.0',id,result:{}});
    else if(method==='tools/list')send({jsonrpc:'2.0',id,result:{tools}});
    else if(method==='tools/call'){

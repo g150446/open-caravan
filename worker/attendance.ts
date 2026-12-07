@@ -1,20 +1,21 @@
 // 勤怠（打刻・修正の申請・管理者の修正）と勤務予定表。予定のカレンダーとは別の表で持ち、共有リビジョンは進めない（打刻のたびに全員の画面を再読込させないため）。
 // 打刻は消さない。修正は元の打刻を取り消し済みにして新しい行を足し、理由と操作したスタッフを残す。
 import {z} from 'zod';
-import type {Actor,Env,Statement} from './types';
+import type {Actor,Doc,Env,Statement} from './types';
 import type {CertificateRequest} from './client-cert';
 import {assert,ApiError} from '../src/lib/errors';
 import {keySchema,monthSchema,punchKindSchema,reasonSchema,shiftSchema,timeSchema} from '../src/lib/validation';
 import {addDays,dateKey,jstDate} from '../src/lib/date';
 import {allowedNext,monthEnd,selfDeadline,weekStartOf,type Punch,type PunchKind,type PunchRequest,type Shift,type OncallEntry,type OncallKind} from '../src/lib/attendance';
-import {audit} from './auth';
-import {get} from './store';
+import {audit,equal} from './auth';
+import {get,list} from './store';
 import {getSettings} from './routes';
 
 type PunchRow={id:string;staff_id:string;work_date:string;kind:Punch['kind'];at:string;source:Punch['source'];device:string|null;reason:string|null;created_by:string;created_at:string;voided_at:string|null;voided_by:string|null;void_reason:string|null};
 type RequestRow={remove?:number;replaces_id?:string|null;replaces_kind?:PunchKind|null;replaces_at?:string|null;id:string;staff_id:string;work_date:string;kind:Punch['kind'];at:string;reason:string;status:PunchRequest['status'];created_at:string;decided_by:string|null;decided_at:string|null;decision_note:string|null};
 type OncallRow={id:string;staff_id:string;work_date:string;kind:OncallKind;start_at:string;end_at:string;note:string;source:OncallEntry['source'];created_by:string;created_at:string;voided_at:string|null;voided_by:string|null;void_reason:string|null};
-type ShiftRow={staff_id:string;day:string;kind:Shift['kind'];pattern:string|null;start:string|null;end:string|null;break_minutes:number;note:string;version:number};
+type ShiftRow={staff_id:string;day:string;kind:Shift['kind'];pattern:string|null;start:string|null;end:string|null;break_minutes:number;note:string;version:number;updated_at:string};
+type DutyRow={staff_id:string;day:string;created_at:string};
 const punchOf=(r:PunchRow):Punch=>({id:r.id,staffId:r.staff_id,workDate:r.work_date,kind:r.kind,at:r.at,source:r.source,device:r.device,reason:r.reason,createdBy:r.created_by,createdAt:r.created_at,voidedAt:r.voided_at,voidedBy:r.voided_by,voidReason:r.void_reason});
 const requestOf=(r:RequestRow):PunchRequest=>({id:r.id,staffId:r.staff_id,workDate:r.work_date,kind:r.kind,at:r.at,reason:r.reason,status:r.status,createdAt:r.created_at,decidedBy:r.decided_by,decidedAt:r.decided_at,decisionNote:r.decision_note,replaces:r.replaces_id?{id:r.replaces_id,kind:r.replaces_kind!,at:r.replaces_at!}:null,remove:!!r.remove});
 const oncallOf=(r:OncallRow):OncallEntry=>({id:r.id,staffId:r.staff_id,workDate:r.work_date,kind:r.kind,start:r.start_at,end:r.end_at,note:r.note,source:r.source,createdBy:r.created_by,createdAt:r.created_at,voidedAt:r.voided_at,voidedBy:r.voided_by,voidReason:r.void_reason});
@@ -176,34 +177,146 @@ export async function attendance(req:Request,env:Env,actor:Actor,method:string,i
  throw new ApiError(404,'APIがありません。');
 }
 
-export async function shifts(env:Env,actor:Actor,method:string,id:string|undefined,params:URLSearchParams,body:Record<string,unknown>|null){
- if(method==='GET'&&!id){
-  // 勤務予定表は全員が見られる。
-  const month=monthSchema.parse(params.get('month'));
-  const [rows,confirmed,oncall]=await Promise.all([env.DB.prepare('SELECT * FROM shifts WHERE day>=? AND day<=?').bind(month+'-01',monthEnd(month)).all<ShiftRow>(),env.DB.prepare('SELECT * FROM shift_months WHERE month=?').bind(month).first<{confirmed_at:string;confirmed_by:string}>(),env.DB.prepare('SELECT staff_id,day FROM oncall_duties WHERE day>=? AND day<=?').bind(month+'-01',monthEnd(month)).all<{staff_id:string;day:string}>()]);
-  return {shifts:rows.results.map(shiftOf),confirmed:confirmed?{at:confirmed.confirmed_at,by:confirmed.confirmed_by}:null,oncall:oncall.results.map(d=>({staffId:d.staff_id,day:d.day}))};
- }
- assert(method==='POST',405,'操作できません。');assert(actor.role==='ADMIN',403,'管理者のみ操作できます。');assert(body,400,'送信データが不正です。');
- const month=monthSchema.parse(body.month),now=new Date().toISOString(),confirmed=await env.DB.prepare('SELECT 1 AS ok FROM shift_months WHERE month=?').bind(month).first();
- if(id==='confirm'){
-  assert(!confirmed,409,'この月はすでに確定しています。');
-  await guarded(env,[{changed:env.DB.prepare('INSERT OR IGNORE INTO shift_months(month,confirmed_at,confirmed_by) VALUES(?,?,?)').bind(month,now,actor.id)},audit(env,actor.id,'SHIFTS_CONFIRMED',month)],'この月はすでに確定しています。');
-  return {ok:true};
- }
- assert(!id,404,'APIがありません。');
- // version 0 は新しいセル。保存は version で競合を確かめ、全部反映されるか1件も反映されないかのどちらか。
+const shiftCellKey=(i:{staffId:string;day:string})=>i.staffId+'|'+i.day;
+const shiftConflict='別のスタッフが勤務予定を更新しました。再読込してください。';
+const previewConflict='勤務予定または変更内容が確認時と異なります。再読込し、変更内容を再確認してください。';
+const shiftConfirmation=(env:Env,month:string)=>env.DB.prepare('SELECT confirmed_at,confirmed_by FROM shift_months WHERE month=?').bind(month).first<{confirmed_at:string;confirmed_by:string}>();
+
+async function readShiftMonth(env:Env,month:string){
+ const range=[month+'-01',monthEnd(month)];
+ const [shifts,confirmed,oncall]=await Promise.all([
+  env.DB.prepare('SELECT * FROM shifts WHERE day>=? AND day<=?').bind(...range).all<ShiftRow>(),
+  shiftConfirmation(env,month),
+  env.DB.prepare('SELECT staff_id,day,created_at FROM oncall_duties WHERE day>=? AND day<=?').bind(...range).all<DutyRow>(),
+ ]);
+ return {shifts:shifts.results,confirmed:confirmed?{at:confirmed.confirmed_at,by:confirmed.confirmed_by}:null,oncall:oncall.results};
+}
+function shiftMonthView(data:Awaited<ReturnType<typeof readShiftMonth>>,staffIds?:Set<string>){
+ return {shifts:data.shifts.filter(r=>!staffIds||staffIds.has(r.staff_id)).map(shiftOf),confirmed:data.confirmed,oncall:data.oncall.filter(d=>!staffIds||staffIds.has(d.staff_id)).map(d=>({staffId:d.staff_id,day:d.day}))};
+}
+function parseShiftChanges(body:Record<string,unknown>){
+ const month=monthSchema.parse(body.month);
  const items=z.array(shiftSchema).max(500).parse(body.items??[]),removes=z.array(z.object({staffId:z.string().max(100),day:keySchema,version:z.number().int().positive()})).max(500).parse(body.remove??[]);
- // オンコール当番は勤務とは別の印。付けるか外すかだけで、version は持たない。
  const oncall=z.array(z.object({staffId:z.string().max(100),day:keySchema,on:z.boolean()})).max(500).parse(body.oncall??[]);
- const keys=[...items,...removes].map(i=>i.staffId+'|'+i.day);assert(keys.length||oncall.length,400,'変更する予定がありません。');assert(new Set(oncall.map(i=>i.staffId+'|'+i.day)).size===oncall.length,400,'同じ日の当番が重複しています。');assert(new Set(keys).size===keys.length,400,'同じ日の予定が重複しています。');
- for(const i of [...items,...removes,...oncall]){assert(i.day.slice(0,7)===month,400,'対象の月の日付を指定してください。');}
- for(const staffId of new Set([...items,...removes,...oncall].map(i=>i.staffId))){const s=await get(env.DB,staffId,'staff');assert(s&&!s.deleted,400,'スタッフが見つかりません。');}
- const steps:(Statement|{changed:Statement})[]=items.map(i=>{const v=[i.kind,i.kind==='WORK'?i.pattern:null,i.kind==='WORK'?i.start:null,i.kind==='WORK'?i.end:null,i.kind==='WORK'?i.breakMinutes:0,i.note,i.version+1,actor.id,now];
-  return {changed:i.version?env.DB.prepare('UPDATE shifts SET kind=?,pattern=?,start=?,end=?,break_minutes=?,note=?,version=?,updated_by=?,updated_at=? WHERE staff_id=? AND day=? AND version=?').bind(...v,i.staffId,i.day,i.version):env.DB.prepare('INSERT INTO shifts(kind,pattern,start,end,break_minutes,note,version,updated_by,updated_at,staff_id,day) VALUES(?,?,?,?,?,?,?,?,?,?,?)').bind(...v,i.staffId,i.day)};});
+ const keys=[...items,...removes].map(shiftCellKey);
+ assert(keys.length||oncall.length,400,'変更する予定がありません。');
+ assert(new Set(oncall.map(shiftCellKey)).size===oncall.length,400,'同じ日の当番が重複しています。');
+ assert(new Set(keys).size===keys.length,400,'同じ日の予定が重複しています。');
+ for(const i of [...items,...removes,...oncall])assert(i.day.slice(0,7)===month,400,'対象の月の日付を指定してください。');
+ return {month,items,removes,oncall};
+}
+type ShiftChanges=ReturnType<typeof parseShiftChanges>;
+const shiftChangeStaffIds=({items,removes,oncall}:ShiftChanges)=>new Set([...items,...removes,...oncall].map(i=>i.staffId));
+const savedShift=(i:Shift):Shift=>({...i,...(i.kind==='WORK'?{}:{pattern:null,start:null,end:null,breakMinutes:0}),version:i.version+1});
+
+async function saveShiftChanges(env:Env,actor:Actor,changes:ShiftChanges,confirmed:boolean,checks:Statement[]=[]){
+ const {month,items,removes,oncall}=changes,now=new Date().toISOString();
+ const steps:(Statement|{changed:Statement})[]=[...checks];
+ for(const input of items){
+  const i=savedShift(input),v=[i.kind,i.pattern,i.start,i.end,i.breakMinutes,i.note,i.version,actor.id,now];
+  // version 0 は空のセルへの登録。変更・削除は読み取った version が一致した場合だけ反映する。
+  steps.push({changed:input.version?env.DB.prepare('UPDATE shifts SET kind=?,pattern=?,start=?,end=?,break_minutes=?,note=?,version=?,updated_by=?,updated_at=? WHERE staff_id=? AND day=? AND version=?').bind(...v,i.staffId,i.day,input.version):env.DB.prepare('INSERT INTO shifts(kind,pattern,start,end,break_minutes,note,version,updated_by,updated_at,staff_id,day) VALUES(?,?,?,?,?,?,?,?,?,?,?)').bind(...v,i.staffId,i.day)});
+ }
  for(const r of removes)steps.push({changed:env.DB.prepare('DELETE FROM shifts WHERE staff_id=? AND day=? AND version=?').bind(r.staffId,r.day,r.version)});
  for(const d of oncall)steps.push(d.on?env.DB.prepare('INSERT OR IGNORE INTO oncall_duties(staff_id,day,created_by,created_at) VALUES(?,?,?,?)').bind(d.staffId,d.day,actor.id,now):env.DB.prepare('DELETE FROM oncall_duties WHERE staff_id=? AND day=?').bind(d.staffId,d.day));
  // 確定した後の変更も受け付けるが、変更履歴で分かるようにする。
- steps.push(audit(env,actor.id,confirmed?'SHIFTS_CHANGED_AFTER_CONFIRM':'SHIFTS_SAVED',month+':'+keys.length+(oncall.length?`+oncall${oncall.length}`:'')));
- await guarded(env,steps,'別のスタッフが勤務予定を更新しました。再読込してください。');
+ steps.push(audit(env,actor.id,confirmed?'SHIFTS_CHANGED_AFTER_CONFIRM':'SHIFTS_SAVED',month+':'+(items.length+removes.length)+(oncall.length?`+oncall${oncall.length}`:'')));
+ await guarded(env,steps,checks.length?previewConflict:shiftConflict);
  return {ok:true};
+}
+
+export async function shifts(env:Env,actor:Actor,method:string,id:string|undefined,params:URLSearchParams,body:Record<string,unknown>|null){
+ if(method==='GET'&&!id)return shiftMonthView(await readShiftMonth(env,monthSchema.parse(params.get('month'))));
+ assert(method==='POST',405,'操作できません。');assert(actor.role==='ADMIN',403,'管理者のみ操作できます。');assert(body,400,'送信データが不正です。');
+ const month=monthSchema.parse(body.month),confirmed=await shiftConfirmation(env,month);
+ if(id==='confirm'){
+  assert(!confirmed,409,'この月はすでに確定しています。');
+  await guarded(env,[{changed:env.DB.prepare('INSERT OR IGNORE INTO shift_months(month,confirmed_at,confirmed_by) VALUES(?,?,?)').bind(month,new Date().toISOString(),actor.id)},audit(env,actor.id,'SHIFTS_CONFIRMED',month)],'この月はすでに確定しています。');
+  return {ok:true};
+ }
+ assert(!id,404,'APIがありません。');
+ const changes=parseShiftChanges(body);
+ for(const staffId of shiftChangeStaffIds(changes)){const staff=await get(env.DB,staffId,'staff');assert(staff&&!staff.deleted,400,'スタッフが見つかりません。');}
+ return saveShiftChanges(env,actor,changes,!!confirmed);
+}
+
+export type ShiftAgentToken={id:string;canWriteShifts:boolean};
+type ShiftPreviewCell={staffId:string;day:string;staffVersion:number;shiftVersion:number|null;shiftUpdatedAt:string|null;dutyCreatedAt:string|null};
+
+// 読み直しと保存の間に画面から編集された場合も、保存と同じバッチ内で検知する。
+function shiftPreviewChecks(env:Env,month:string,confirmedAt:string|null,cells:ShiftPreviewCell[]){
+ const guardId=crypto.randomUUID();
+ const check=env.DB.prepare(`INSERT INTO guards(id,ok)
+  SELECT ?, (SELECT confirmed_at FROM shift_months WHERE month=?) IS ?
+   AND NOT EXISTS (
+    SELECT 1 FROM json_each(?) AS cell
+    LEFT JOIN records AS staff ON staff.id=json_extract(cell.value,'$.staffId') AND staff.kind='staff'
+    LEFT JOIN shifts AS shift ON shift.staff_id=staff.id AND shift.day=json_extract(cell.value,'$.day')
+    LEFT JOIN oncall_duties AS duty ON duty.staff_id=staff.id AND duty.day=json_extract(cell.value,'$.day')
+    WHERE staff.version IS NOT json_extract(cell.value,'$.staffVersion')
+     OR shift.version IS NOT json_extract(cell.value,'$.shiftVersion')
+     OR shift.updated_at IS NOT json_extract(cell.value,'$.shiftUpdatedAt')
+     OR duty.created_at IS NOT json_extract(cell.value,'$.dutyCreatedAt')
+   )`).bind(guardId,month,confirmedAt,JSON.stringify(cells));
+ return [check,env.DB.prepare('DELETE FROM guards WHERE id=?').bind(guardId)];
+}
+
+async function signShiftPreview(env:Env,token:ShiftAgentToken,changes:ShiftChanges,confirmedAt:string|null,cells:ShiftPreviewCell[]){
+ const encode=new TextEncoder();
+ const key=await crypto.subtle.importKey('raw',encode.encode(env.AUTH_PEPPER),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ const message=encode.encode(JSON.stringify(['agent-shifts',token.id,changes,confirmedAt,cells]));
+ const signature=await crypto.subtle.sign('HMAC',key,message);
+ return Array.from(new Uint8Array(signature),byte=>byte.toString(16).padStart(2,'0')).join('');
+}
+
+const isActiveShiftStaff=(staff:Doc|null):staff is Doc=>!!staff?.active&&!staff.deleted;
+
+export async function listAgentShifts(env:Env,params:URLSearchParams){
+ const month=monthSchema.parse(params.get('month'));
+ const staffId=z.string().min(1).max(100).nullable().parse(params.get('staffId'));
+ const [data,roster,settings]=await Promise.all([readShiftMonth(env,month),list(env.DB,'staff'),getSettings(env.DB)]);
+ const staff=roster.filter(s=>isActiveShiftStaff(s)&&(staffId===null||s.id===staffId)).map(s=>({id:s.id,name:s.name,profession:s.profession}));
+ assert(!staffId||staff.length,404,'有効なスタッフが見つかりません。');
+ return {month,staff,...shiftMonthView(data,new Set(staff.map(s=>s.id))),shiftPatterns:settings.shiftPatterns};
+}
+
+export async function changeAgentShifts(env:Env,actor:Actor,token:ShiftAgentToken,body:Record<string,unknown>){
+ assert(token.canWriteShifts,403,'勤務予定の修正を許可されたAPIトークンが必要です。');
+ const {dryRun,previewToken}=z.object({dryRun:z.boolean().default(true),previewToken:z.string().regex(/^[a-f0-9]{64}$/).optional()}).parse(body);
+ assert(dryRun||previewToken,400,'先に確認モードで変更内容を確認してください。');
+ const changes=parseShiftChanges(body),{month,items,removes,oncall}=changes;
+ assert(items.length+removes.length+oncall.length<=40,400,'一度に変更できるのは40件までです。');
+
+ const staffIds=[...shiftChangeStaffIds(changes)];
+ const [data,staffRows]=await Promise.all([readShiftMonth(env,month),Promise.all(staffIds.map(id=>get(env.DB,id,'staff')))]);
+ const staff=new Map(staffRows.filter(isActiveShiftStaff).map(s=>[s.id,s]));
+ assert(staff.size===staffIds.length,dryRun?400:409,dryRun?'有効なスタッフが見つかりません。':previewConflict);
+ const byCell=(r:{staff_id:string;day:string})=>shiftCellKey({staffId:r.staff_id,day:r.day});
+ const shiftsByCell=new Map(data.shifts.map(row=>[byCell(row),row]));
+ const dutiesByCell=new Map(data.oncall.map(row=>[byCell(row),row]));
+ const shiftChanges=new Map<string,Shift|null>(items.map(i=>[shiftCellKey(i),savedShift(i)]));
+ for(const i of removes)shiftChanges.set(shiftCellKey(i),null);
+ const dutyChanges=new Map(oncall.map(i=>[shiftCellKey(i),i.on]));
+ for(const i of [...items,...removes])assert((shiftsByCell.get(shiftCellKey(i))?.version??0)===i.version,409,dryRun?shiftConflict:previewConflict);
+
+ const cells:ShiftPreviewCell[]=[];
+ const targets=new Map([...items,...removes,...oncall].map(i=>[shiftCellKey(i),i]));
+ const diffs=[...targets].map(([key,{staffId,day}])=>{
+  const employee=staff.get(staffId)!,row=shiftsByCell.get(key),duty=dutiesByCell.get(key);
+  const before={shift:row?shiftOf(row):null,oncall:!!duty};
+  const after={shift:shiftChanges.has(key)?shiftChanges.get(key)!:before.shift,oncall:dutyChanges.get(key)??before.oncall};
+  cells.push({staffId,day,staffVersion:employee.version,shiftVersion:row?.version??null,shiftUpdatedAt:row?.updated_at??null,dutyCreatedAt:duty?.created_at??null});
+  return {staffId,staffName:employee.name,day,before,after};
+ });
+ const confirmedAt=data.confirmed?.at??null;
+ const signature=await signShiftPreview(env,token,changes,confirmedAt,cells);
+ if(dryRun){
+  assert(shiftChanges.size||diffs.some(d=>d.before.oncall!==d.after.oncall),400,'変更する予定がありません。');
+  return {ok:true,dryRun:true,month,confirmed:data.confirmed,changes:diffs,previewToken:signature};
+ }
+ assert(equal(previewToken!,signature),409,previewConflict);
+ const committed={...changes,oncall:oncall.filter(i=>dutiesByCell.has(shiftCellKey(i))!==i.on)};
+ assert(shiftChanges.size||committed.oncall.length,409,previewConflict);
+ await saveShiftChanges(env,actor,committed,!!data.confirmed,shiftPreviewChecks(env,month,confirmedAt,cells));
+ return {ok:true,dryRun:false,month,confirmed:data.confirmed,changes:diffs};
 }

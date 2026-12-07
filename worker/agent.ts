@@ -9,6 +9,7 @@ import {effectivePrefs,prefsSummary,slotLabel,slotOf} from '../src/lib/visitPref
 import {townName} from '../src/lib/address';
 import {commit,decode,get,list,put,bulkPut,revision,snapshot} from './store';
 import {makeAppointment,remove,type Entry} from './domain';
+import {changeAgentShifts,listAgentShifts,type ShiftAgentToken} from './attendance';
 import type {VisitPrefs,VisitSlot} from '../src/models';
 
 const same=(a:VisitSlot,b:VisitSlot)=>a.weekday===b.weekday&&a.part===b.part;
@@ -174,11 +175,13 @@ async function updatePrefs(env:Env,actor:Actor,id:string,body:Record<string,unkn
  }
 }
 
-export async function agent(env:Env,actor:Actor,method:string,parts:string[],params:URLSearchParams,body:Record<string,unknown>|null){
+export async function agent(env:Env,actor:Actor,token:ShiftAgentToken,method:string,parts:string[],params:URLSearchParams,body:Record<string,unknown>|null){
  const [resource,id,operation,...rest]=parts;assert(!rest.length,404,'APIがありません。');
  if(resource==='patients'&&!id&&method==='GET'){const month=monthSchema.parse(params.get('month')??nextMonth(dateKey(new Date())).slice(0,7));return snapshot(env.DB,async()=>({month,patients:await patients(env,month)}));}
  if(resource==='patients'&&id&&operation==='visit-prefs'&&method==='PATCH')return updatePrefs(env,actor,id,body??{});
  if(resource==='staff'&&!id&&method==='GET')return {staff:(await activeStaff(env)).filter(s=>s.id!==actor.id).map(s=>({id:s.id,name:s.name,kana:s.kana??'',profession:s.profession,role:s.role}))};
+ if(resource==='shifts'&&!id&&method==='GET')return listAgentShifts(env,params);
+ if(resource==='shifts'&&id==='change'&&!operation&&method==='POST')return changeAgentShifts(env,actor,token,body??{});
  if(resource==='appointments'&&!id&&method==='GET'){
   const from=keySchema.parse(params.get('from')),to=keySchema.parse(params.get('to'));assert(to>from&&to<=addDays(from,62),400,'取得期間は1〜62日で指定してください。');
   return snapshot(env.DB,async()=>{const [items,patientsList,staff,facilities]=await Promise.all([list(env.DB,'appointments','AND cancelled=0 AND starts_at>=? AND starts_at<? ORDER BY starts_at',[jstDate(from).toISOString(),jstDate(to).toISOString()]),list(env.DB,'patients'),list(env.DB,'staff'),list(env.DB,'facilities')]);
