@@ -102,6 +102,8 @@ test('patient bank transfer status persists, defaults to not submitted and survi
  let p=(await f.call('bootstrap')).data.data.patients[0];assert.equal(p.bankTransfer,'NOT_SUBMITTED');
  assert.equal((await f.mutate('patients/'+p.id,'PATCH',{...input,version:p.version,bankTransfer:'IN_PROGRESS'})).res.status,200);
  p=(await f.call('bootstrap')).data.data.patients[0];assert.equal(p.bankTransfer,'IN_PROGRESS');
+ assert.equal((await f.mutate('patients/'+p.id,'PATCH',{...input,version:p.version,bankTransfer:'NOT_APPLICABLE'})).res.status,200);p=(await f.call('bootstrap')).data.data.patients[0];assert.equal(p.bankTransfer,'NOT_APPLICABLE');
+ assert.equal((await f.mutate('patients/'+p.id,'PATCH',{...input,version:p.version,bankTransfer:'IN_PROGRESS'})).res.status,200);p=(await f.call('bootstrap')).data.data.patients[0];
  assert.equal((await f.mutate('patients/'+p.id,'PATCH',{...input,version:p.version})).res.status,200);assert.equal((await f.call('bootstrap')).data.data.patients[0].bankTransfer,'IN_PROGRESS');
  const r=await f.call('imports/patients/start','POST',{revision:f.revision});const id=r.data.id;
  await f.call('imports/patients/preview','POST',{id,chunk:0,rows:[['BANK001','架空患者','','','','','']]});
