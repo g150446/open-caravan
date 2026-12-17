@@ -1,3 +1,4 @@
+import {manageAiTargets,syncAiTargets} from './ai-targets';
 import {serveStatic} from './static';
 import {z} from 'zod';
 import type {Env,Actor,Doc} from './types';
@@ -32,6 +33,7 @@ async function api(req:Request,env:Env,url:URL):Promise<Response>{
  // エージェント用 API は Bearer トークンだけで認証する（Cookie・CSRF は使わない）。端末証明書の確認は fetch() で済んでいる。
  if(resource==='agent'){const {staff,token}=await authenticateAgent(req,env);return json(await agent(env,staff,token,method,[id,operation,...rest].filter(x=>x!==undefined),url.searchParams,method==='GET'?null:await bodyOf(req)));}
  const certificateRoute=resource==='staff'&&!!id&&operation==='certificates'&&rest.length<=1,tokenRoute=resource==='staff'&&!!id&&operation==='api-tokens'&&rest.length<=1,geoRoute=resource==='geo';assert(!rest.length||certificateRoute||tokenRoute||geoRoute,404,'APIがありません。');
+ if(resource==='monitor'&&id==='ai-targets-sync'&&!operation)return json(await syncAiTargets(req,env));
  if(resource==='health'){assert(method==='GET',405,'操作できません。');await revision(env.DB);return json({status:'ok'});}
  if(resource==='auth'&&id==='login'&&method==='POST'){const r=await login(req,env,await bodyOf(req));return json(r.body,200,{'Set-Cookie':r.cookie});}
  if(resource==='setup'&&!operation&&method==='POST'){if(id==='check')return json(await setupCheck(req,env,await bodyOf(req)));if(!id)return json(await setup(req,env,await bodyOf(req)));}
@@ -41,6 +43,7 @@ async function api(req:Request,env:Env,url:URL):Promise<Response>{
  if(resource==='auth'&&id==='password'&&method==='POST')return json(await changePassword(env,actor,session.id,await bodyOf(req)));
  // 仮パスワードのままでは、自分のパスワードを設定するまで他のAPIを使えない。
  assert(!actor.mustChangePassword,403,'パスワードを設定してください。');
+ if(resource==='monitor'&&id==='ai-targets'&&!operation)return json(await manageAiTargets(env,actor,method,method==='POST'?await bodyOf(req):undefined));
  if(resource==='monitor'&&id==='ticket'&&!operation&&method==='POST')return json(await monitorTicket(req,env,actor,await bodyOf(req)));
  if(geoRoute){assert(method==='GET',405,'操作できません。');return geoDictionary(url.pathname.slice('/api/geo/'.length),url.searchParams);}
  if(resource==='geocodes'&&!id)return json(await geocodes(env,actor,method,method==='POST'?await bodyOf(req):null));
