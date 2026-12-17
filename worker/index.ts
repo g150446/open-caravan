@@ -59,6 +59,14 @@ async function api(req:Request,env:Env,url:URL):Promise<Response>{
    const out=[];for(const a of items){const p=patientForTitle(String(a.title??''),patients);if(!p)continue;out.push({id:a.id,version:a.version,startsAt:a.startsAt,endsAt:a.endsAt,title:a.title,staffIds:a.staffIds,seriesId:a.seriesId??null,patient:{id:p.id,name:p.name,number:p.number}});if(out.length>=500)break;}
    return out;}));
  }
+ // 日別出力の「次回訪問日」: 患者ごとに、指定日の翌日以降で最初の予定の開始日時を返す。
+ if(resource==='appointments'&&id==='next-visits'&&!operation&&method==='GET'){
+  const after=keySchema.parse(url.searchParams.get('after')),ids=[...new Set((url.searchParams.get('patients')??'').split(',').filter(Boolean))];
+  assert(ids.length<=200,400,'患者は200人までにしてください。');
+  return json(await snapshot(env.DB,async()=>{const out:Record<string,string>={};const since=jstDate(addDays(after,1)).toISOString();
+   for(const pid of ids){const [n]=await list(env.DB,'appointments','AND patient_id=? AND cancelled=0 AND starts_at>=? ORDER BY starts_at LIMIT 1',[pid,since]);if(n)out[pid]=String(n.startsAt);}
+   return out;}));
+ }
  if(resource==='appointments'&&method==='GET'){
  if(id)return json(await snapshot(env.DB,async()=>{const a=await get(env.DB,id,'appointments');assert(a&&!a.cancelled,404,'予定が見つかりません。');let previous:Doc[]=[],next:Doc[]=[];if(a.patientId){previous=(await list(env.DB,'appointments','AND patient_id=? AND cancelled=0 AND starts_at<? ORDER BY starts_at DESC LIMIT 3',[a.patientId,a.startsAt]));next=await list(env.DB,'appointments','AND patient_id=? AND cancelled=0 AND starts_at>? ORDER BY starts_at LIMIT 3',[a.patientId,a.startsAt]);}return {appointment:a,previous,next,series:a.seriesId?await get(env.DB,String(a.seriesId),'series'):null};}));
  const from=keySchema.parse(url.searchParams.get('from')),to=keySchema.parse(url.searchParams.get('to'));assert(to>from&&to<=addDays(from,370),400,'取得期間は1〜370日で指定してください。');

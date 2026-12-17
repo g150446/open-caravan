@@ -1,5 +1,5 @@
 // 日付見出し・スタッフ列の⋮メニューから開く「予定をまとめて複製」と「出力（日別）」。どちらもクロスログの同名機能にならう。
-import {useState} from 'react';
+import {useEffect,useState} from 'react';
 import type {Api,Appointment,Masters} from '../models';
 import {addDays,timeKey} from '../lib/date';
 import {dayCsv,dayPrintHtml,exportColumns,exportDayLabel,exportFileName,isMorning,type ExportColumn} from '../lib/dayExport';
@@ -34,9 +34,15 @@ export function CopyAppointments({day,title,items,masters,describe,revision,api,
   <div className="form-footer"><button type="button" onClick={onClose}>キャンセル</button><button className="primary" disabled={busy||!targets.length}>{busy?'複製中…':`${targets.length}件を複製する`}</button></div></form>;
 }
 
-export function ExportDay({day,title,items,masters,officeName,onClose}:{day:string;title:string;items:Appointment[];masters:Masters;officeName:string;onClose:()=>void}){
+export function ExportDay({api,day,title,items,masters,officeName,onClose}:{api:Api;day:string;title:string;items:Appointment[];masters:Masters;officeName:string;onClose:()=>void}){
  const [columns,C]=useState<ExportColumn[]>(exportColumns.filter(c=>c.checked).map(c=>c.key)),[split,SP]=useState(false),[format,FM]=useState<'print'|'csv'>('print'),[error,E]=useState('');
- const submit=(e:React.FormEvent)=>{e.preventDefault();E('');const o={columns,split};
+ // 次回訪問日は表示中の期間の外にあることが多いので、開いたときにサーバーから取っておく（送信時に待つとポップアップがブロックされる）。
+ const [nextVisits,NV]=useState<Record<string,string>|null>(null);
+ const patientIds=[...new Set(items.map(a=>a.patientId).filter((x):x is string=>!!x))].join(',');
+ useEffect(()=>{let live=true;NV(null);if(!patientIds){NV({});return;}
+  api(`appointments/next-visits?after=${day}&patients=${encodeURIComponent(patientIds)}`).then(r=>{if(live)NV(r.data);}).catch(e=>{if(live){NV({});E('次回訪問日を取得できませんでした（次回の欄は空欄で出力されます）: '+(e as Error).message);}});
+  return()=>{live=false;};},[api,day,patientIds]);
+ const submit=(e:React.FormEvent)=>{e.preventDefault();E('');const o={columns,split,nextVisits:nextVisits??{}};
   if(format==='csv'){const url=URL.createObjectURL(new Blob([dayCsv(day,items,masters,o)],{type:'text/csv;charset=utf-8'}));const link=document.createElement('a');link.href=url;link.download=exportFileName(day);document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);onClose();return;}
   // 印刷用ページを別ウィンドウで開き、ブラウザの印刷画面を出す（「PDFに保存」も選べる）。
   const w=window.open('','_blank');if(!w){E('ポップアップがブロックされました。ブラウザでこのサイトのポップアップを許可してください。');return;}
@@ -48,5 +54,5 @@ export function ExportDay({day,title,items,masters,officeName,onClose}:{day:stri
   <div className="field"><span>シートの出力形式</span><div className="segmented choice" role="group" aria-label="シートの出力形式">{([[false,'1日'],[true,'午前午後で分割']] as const).map(([k,l])=><button type="button" key={l} className={split===k?'active':''} aria-pressed={split===k} onClick={()=>SP(k)}>{l}</button>)}</div></div>
   <div className="field"><span>ファイル形式</span><div className="segmented choice" role="group" aria-label="ファイル形式">{([['print','印刷・PDF'],['csv','Excel（CSV）']] as const).map(([k,l])=><button type="button" key={k} className={format===k?'active':''} aria-pressed={format===k} onClick={()=>FM(k)}>{l}</button>)}</div></div>
   <p className="hint">{format==='print'?'印刷用のページを別のタブで開きます。印刷画面の送信先で「PDFに保存」を選ぶと PDF になります。':'Excel でそのまま開ける CSV ファイルをダウンロードします。'}</p>
-  <div className="form-footer"><button type="button" onClick={onClose}>閉じる</button><button className="primary" disabled={!items.length}>{format==='print'?'印刷用ページを開く':'ダウンロードする'}</button></div></form>;
+  <div className="form-footer"><button type="button" onClick={onClose}>閉じる</button><button className="primary" disabled={!items.length||!nextVisits}>{!nextVisits?'次回予定を確認中…':format==='print'?'印刷用ページを開く':'ダウンロードする'}</button></div></form>;
 }

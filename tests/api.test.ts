@@ -188,3 +188,9 @@ test('organization CSV keeps kana and patient links survive older editing and im
   assert.equal((await read()).data.patients[0].nursingStationId,null);
  }finally{f.db.close();}
 });
+test('next visits return each patient\'s first appointment after the given day',async()=>{const f=fixture();const admin=await f.initialize();await f.mutate('patients','POST',{number:'N001',name:'次回患者',address:'',movacalUrl:'',facilityId:null,handover:''});const p=(await f.call('bootstrap')).data.data.patients[0];const day=addDays(weekStart(dateKey(new Date())),7);
+ const r=await f.mutate('appointments','POST',{patientId:p.id,title:'',date:day,startTime:'09:00',endTime:'09:30',staffIds:[admin.id],memo:'',recurrence:{kind:'weekly',interval:1,weekdays:[1],ordinals:[]},endDate:addDays(day,14)});assert.equal(r.res.status,200,JSON.stringify(r.data));
+ let n=await f.call(`appointments/next-visits?after=${day}&patients=${p.id},missing`);assert.equal(n.res.status,200,JSON.stringify(n.data));assert.deepEqual(Object.keys(n.data.data),[p.id]);assert.equal(dateKey(n.data.data[p.id]),addDays(day,7));
+ n=await f.call(`appointments/next-visits?after=${addDays(day,14)}&patients=${p.id}`);assert.deepEqual(n.data.data,{});
+ assert.equal((await f.call(`appointments/next-visits?after=bad&patients=${p.id}`)).res.status,400);
+});
