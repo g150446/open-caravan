@@ -8,6 +8,8 @@ type Turn={at:string;role:string;text:string};
 type Memo={at:string;kind:string;summary:string;name:string;callbackNumber:string};
 // hasStaff: 担当者（人）が話した通話。AI 応答オフの着信と AI からの転送を、通話の後に文字起こししたもの。
 type PastCall={id:string;startedAt:string|null;caller:string;utterances:number;preview:string;memo?:Memo|null;hasStaff?:boolean};
+// 通話の後の文字起こしを処理中の通話。retrying は失敗して再試行を待っているもの。
+type Transcribing={id:string;caller:string;startedAt:number;state:'processing'|'retrying'};
 type Transcript={id:string;turns:Turn[];memo?:Memo|null};
 // 担当者の在席状態。在席中は AI が担当者へ転送し、離席中は折り返しの連絡先を聞いて電話を切る。
 type Presence={status:'present'|'away';changedBy:string|null;changedAt:number|null;editable:boolean};
@@ -45,7 +47,7 @@ function MemoView({memo}:{memo:Memo}){
 }
 
 export function MonitorView({api,patients}:{api:Api;patients:Patient[]}){
- const [connection,setConnection]=useState('接続中…'),[calls,setCalls]=useState<Call[]>([]),[targets,setTargets]=useState<string[]>([]),[listening,setListening]=useState<string|null>(null),[message,setMessage]=useState<{text:string;error?:boolean}|null>(null),[volume,setVolume]=useState(1),[live,setLive]=useState<Record<string,Turn[]>>({}),[past,setPast]=useState<PastCall[]>([]),[openId,setOpenId]=useState<string|null>(null),[transcript,setTranscript]=useState<Transcript|null>(null),[presence,setPresence]=useState<Presence|null>(null),[aiMode,setAiMode]=useState<AiMode|null>(null),[staffMode,setStaffMode]=useState<AiMode|null>(null),[transcribeMode,setTranscribeMode]=useState<AiMode|null>(null);
+ const [connection,setConnection]=useState('接続中…'),[calls,setCalls]=useState<Call[]>([]),[targets,setTargets]=useState<string[]>([]),[listening,setListening]=useState<string|null>(null),[message,setMessage]=useState<{text:string;error?:boolean}|null>(null),[volume,setVolume]=useState(1),[live,setLive]=useState<Record<string,Turn[]>>({}),[past,setPast]=useState<PastCall[]>([]),[openId,setOpenId]=useState<string|null>(null),[transcript,setTranscript]=useState<Transcript|null>(null),[presence,setPresence]=useState<Presence|null>(null),[aiMode,setAiMode]=useState<AiMode|null>(null),[staffMode,setStaffMode]=useState<AiMode|null>(null),[transcribeMode,setTranscribeMode]=useState<AiMode|null>(null),[transcribing,setTranscribing]=useState<Transcribing[]>([]);
  // 自動で聴く: 新しい AI 通話でチャイムを鳴らし、そのまま音声を流す。設定は端末ごとに保存する。
  const [autoListen,setAutoListen]=useState(()=>localStorage.getItem(AUTO_LISTEN_KEY)==='1'),[audioReady,setAudioReady]=useState(false);
  const autoListenRef=useRef(autoListen),requestedId=useRef<string|null>(null),stoppedIds=useRef(new Set<string>()),firstCalls=useRef(true);
@@ -108,6 +110,7 @@ export function MonitorView({api,patients}:{api:Api;patients:Patient[]}){
     else if(msg.type==='calls')onCalls(msg.calls);
     else if(msg.type==='utterance')setLive(prev=>({...prev,[msg.id]:[...(prev[msg.id]??[]),{at:msg.at,role:msg.role,text:msg.text}]}));
     else if(msg.type==='utterances')setLive(prev=>({...prev,[msg.id]:msg.items}));
+    else if(msg.type==='transcribing')setTranscribing(msg.items);
     else if(msg.type==='transcripts')setPast(msg.items);
     else if(msg.type==='transcripts-changed')send({type:'transcripts'});
     else if(msg.type==='transcript')setTranscript(msg.transcript);
@@ -118,7 +121,7 @@ export function MonitorView({api,patients}:{api:Api;patients:Patient[]}){
     else if(msg.type==='listening'){changeListening(msg.id);if(msg.id)void wakeAudio();}
     else if(msg.type==='error'){requestedId.current=null;setMessage({text:msg.message,error:true});}
    };
-   ws.onclose=()=>{clearInterval(renew);changeListening(null);setPresence(null);setAiMode(null);setStaffMode(null);setTranscribeMode(null);if(!stopped){failures++;setConnection(failures>=FAILURES_BEFORE_HINT?certificateHint:'切断されました。再接続しています…');retry=setTimeout(connect,RECONNECT_MS);}};
+   ws.onclose=()=>{clearInterval(renew);changeListening(null);setPresence(null);setAiMode(null);setStaffMode(null);setTranscribeMode(null);setTranscribing([]);if(!stopped){failures++;setConnection(failures>=FAILURES_BEFORE_HINT?certificateHint:'切断されました。再接続しています…');retry=setTimeout(connect,RECONNECT_MS);}};
   }
   void connect();
   const onVisible=()=>{void updateWakeLock();if(document.visibilityState==='visible'&&autoListenRef.current)void wakeAudio();};
@@ -191,7 +194,10 @@ export function MonitorView({api,patients}:{api:Api;patients:Patient[]}){
    {(live[call.id]?.length??0)>0&&<Turns turns={live[call.id]} follow/>}
   </section>)}
   <h2 className="monitor-heading">過去の会話</h2>
-  {past.length===0?<p className="monitor-empty">文字起こしはまだありません</p>:<ul className="monitor-past">{past.map(item=><li key={item.id}>
+  {transcribing.map(item=><section className="monitor-call" key={item.id} role="status">
+   <div><strong>{item.state==='retrying'?'文字起こしの再試行を待っています':'文字起こし処理中…'}</strong><small>{dateTime(new Date(item.startedAt).toISOString())}・発信者 {item.caller||'不明'}</small></div>
+  </section>)}
+  {past.length===0?transcribing.length===0&&<p className="monitor-empty">文字起こしはまだありません</p>:<ul className="monitor-past">{past.map(item=><li key={item.id}>
    <button aria-expanded={openId===item.id} onClick={()=>togglePast(item.id)}><strong>{dateTime(item.startedAt)}</strong><span>発信者 {item.caller||'不明'}・{item.utterances}発話{item.hasStaff&&<b className="monitor-staff-badge">担当者対応</b>}</span>{item.memo?<MemoView memo={item.memo}/>:<small>{item.preview}</small>}</button>
    {openId===item.id&&(transcript?.id===item.id?<Turns turns={transcript.turns}/>:<p className="hint">読み込み中…</p>)}
   </li>)}</ul>}
