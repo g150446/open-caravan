@@ -45,7 +45,7 @@ function MemoView({memo}:{memo:Memo}){
 }
 
 export function MonitorView({api,patients}:{api:Api;patients:Patient[]}){
- const [connection,setConnection]=useState('接続中…'),[calls,setCalls]=useState<Call[]>([]),[targets,setTargets]=useState<string[]>([]),[listening,setListening]=useState<string|null>(null),[message,setMessage]=useState<{text:string;error?:boolean}|null>(null),[volume,setVolume]=useState(1),[live,setLive]=useState<Record<string,Turn[]>>({}),[past,setPast]=useState<PastCall[]>([]),[openId,setOpenId]=useState<string|null>(null),[transcript,setTranscript]=useState<Transcript|null>(null),[presence,setPresence]=useState<Presence|null>(null),[aiMode,setAiMode]=useState<AiMode|null>(null),[staffMode,setStaffMode]=useState<AiMode|null>(null);
+ const [connection,setConnection]=useState('接続中…'),[calls,setCalls]=useState<Call[]>([]),[targets,setTargets]=useState<string[]>([]),[listening,setListening]=useState<string|null>(null),[message,setMessage]=useState<{text:string;error?:boolean}|null>(null),[volume,setVolume]=useState(1),[live,setLive]=useState<Record<string,Turn[]>>({}),[past,setPast]=useState<PastCall[]>([]),[openId,setOpenId]=useState<string|null>(null),[transcript,setTranscript]=useState<Transcript|null>(null),[presence,setPresence]=useState<Presence|null>(null),[aiMode,setAiMode]=useState<AiMode|null>(null),[staffMode,setStaffMode]=useState<AiMode|null>(null),[transcribeMode,setTranscribeMode]=useState<AiMode|null>(null);
  // 自動で聴く: 新しい AI 通話でチャイムを鳴らし、そのまま音声を流す。設定は端末ごとに保存する。
  const [autoListen,setAutoListen]=useState(()=>localStorage.getItem(AUTO_LISTEN_KEY)==='1'),[audioReady,setAudioReady]=useState(false);
  const autoListenRef=useRef(autoListen),requestedId=useRef<string|null>(null),stoppedIds=useRef(new Set<string>()),firstCalls=useRef(true);
@@ -113,11 +113,12 @@ export function MonitorView({api,patients}:{api:Api;patients:Patient[]}){
     else if(msg.type==='transcript')setTranscript(msg.transcript);
     else if(msg.type==='aiMode')setAiMode({mode:msg.mode,changedBy:msg.changedBy??null,changedAt:msg.changedAt??null,editable:msg.editable===true});
     else if(msg.type==='staffMode')setStaffMode({mode:msg.mode,changedBy:msg.changedBy??null,changedAt:msg.changedAt??null,editable:msg.editable===true});
+    else if(msg.type==='transcribeMode')setTranscribeMode({mode:msg.mode,changedBy:msg.changedBy??null,changedAt:msg.changedAt??null,editable:msg.editable===true});
     else if(msg.type==='presence')setPresence({status:msg.status,changedBy:msg.changedBy??null,changedAt:msg.changedAt??null,editable:msg.editable===true});
     else if(msg.type==='listening'){changeListening(msg.id);if(msg.id)void wakeAudio();}
     else if(msg.type==='error'){requestedId.current=null;setMessage({text:msg.message,error:true});}
    };
-   ws.onclose=()=>{clearInterval(renew);changeListening(null);setPresence(null);setAiMode(null);if(!stopped){failures++;setConnection(failures>=FAILURES_BEFORE_HINT?certificateHint:'切断されました。再接続しています…');retry=setTimeout(connect,RECONNECT_MS);}};
+   ws.onclose=()=>{clearInterval(renew);changeListening(null);setPresence(null);setAiMode(null);setStaffMode(null);setTranscribeMode(null);if(!stopped){failures++;setConnection(failures>=FAILURES_BEFORE_HINT?certificateHint:'切断されました。再接続しています…');retry=setTimeout(connect,RECONNECT_MS);}};
   }
   void connect();
   const onVisible=()=>{void updateWakeLock();if(document.visibilityState==='visible'&&autoListenRef.current)void wakeAudio();};
@@ -166,6 +167,11 @@ export function MonitorView({api,patients}:{api:Api;patients:Patient[]}){
    <span>通常着信（担当者スマホ）</span>
    <div className="monitor-presence-toggle" role="group" aria-label="通常着信のオン/オフ">{(['on','off'] as const).map(mode=><button key={mode} aria-pressed={staffMode?.mode===mode} className={staffMode?.mode===mode?'primary':''} disabled={!staffMode?.editable||staffMode.mode===mode} onClick={()=>send({type:'staffMode',mode})}>{mode==='on'?'オン':'オフ'}</button>)}</div>
    <small>{!staffMode?'通常着信の設定を読み込んでいます…':staffMode.mode==='on'?'通常着信で担当者スマホを呼び出します。':'通常着信で担当者スマホを呼び出しません。'} 固定電話は引き続き鳴ります。{staffMode?.changedAt&&'（'+dateTime(new Date(staffMode.changedAt).toISOString())+' '+(staffMode.changedBy??'')+'）'}</small>
+  </div>
+  <div className="monitor-presence">
+   <span>担当者の通話の文字起こし</span>
+   <div className="monitor-presence-toggle" role="group" aria-label="担当者の通話の文字起こしのオン/オフ">{(['on','off'] as const).map(mode=><button key={mode} aria-pressed={transcribeMode?.mode===mode} className={transcribeMode?.mode===mode?'primary':''} disabled={!transcribeMode?.editable||transcribeMode.mode===mode} onClick={()=>send({type:'transcribeMode',mode})}>{mode==='on'?'オン':'オフ'}</button>)}</div>
+   <small>{!transcribeMode?'文字起こしの設定を読み込んでいます…':transcribeMode.mode==='on'?'AI が応答しない着信に担当者が出た通話を録音し、通話の後に文字起こしして要約を Slack に投稿します。録音は文字起こしの後に削除します。':'AI が応答しない着信は録音も文字起こしもしません。'} AI から転送した通話は、この設定に関わらず文字起こしします。{transcribeMode?.changedAt&&`（${dateTime(new Date(transcribeMode.changedAt).toISOString())} ${transcribeMode.changedBy??''}）`}</small>
   </div>
   <div className={aiMode?.mode==='off'?'monitor-presence inactive':'monitor-presence'}>
    <span>担当者</span>
