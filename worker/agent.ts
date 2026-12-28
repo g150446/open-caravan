@@ -3,10 +3,11 @@
 import {z} from 'zod';
 import type {Actor,Doc,Env,Row} from './types';
 import {assert,ApiError} from '../src/lib/errors';
-import {keySchema,monthSchema,timeSchema,visitPrefsSchema,appointmentSchema} from '../src/lib/validation';
+import {keySchema,monthSchema,timeSchema,visitPrefsSchema,appointmentSchema,legacyVisitMarkSchema,visitMarksSchema} from '../src/lib/validation';
 import {addDays,dateKey,jstDate,nextMonth,timeKey} from '../src/lib/date';
 import {effectivePrefs,prefsSummary,slotLabel,slotOf} from '../src/lib/visitPrefs';
 import {townName} from '../src/lib/address';
+import {legacyVisitMark,storedVisitMarks,updateVisitMarks,visibleVisitMarks,visitMarkFields} from '../src/lib/visitMark';
 import {commit,decode,get,list,put,bulkPut,revision,snapshot} from './store';
 import {makeAppointment,remove,type Entry} from './domain';
 import {changeAgentShifts,listAgentShifts,type ShiftAgentToken} from './attendance';
@@ -15,9 +16,19 @@ import type {VisitPrefs,VisitSlot} from '../src/models';
 const same=(a:VisitSlot,b:VisitSlot)=>a.weekday===b.weekday&&a.part===b.part;
 const staffName=(staff:Doc[],id:string)=>String(staff.find(s=>s.id===id)?.name??id);
 // 予定を日本時間の日付・時刻で表す。
-function visit(a:Doc,staff:Doc[]){
+function visit(a:Doc,staff:Doc[],today:string){
  const startsAt=String(a.startsAt);
- return {id:a.id,version:a.version,date:dateKey(startsAt),startTime:timeKey(startsAt),endTime:timeKey(String(a.endsAt)),slot:slotLabel(slotOf(startsAt)),staffIds:a.staffIds as string[],staff:(a.staffIds as string[]).map(id=>staffName(staff,id)),mark:a.mark??'',recurring:!!a.seriesId};
+ return {id:a.id,version:a.version,date:dateKey(startsAt),startTime:timeKey(startsAt),endTime:timeKey(String(a.endsAt)),slot:slotLabel(slotOf(startsAt)),staffIds:a.staffIds as string[],staff:(a.staffIds as string[]).map(id=>staffName(staff,id)),mark:legacyVisitMark(storedVisitMarks(a)),marks:visibleVisitMarks({...a,startsAt},today),recurring:!!a.seriesId};
+}
+// 30日処方制限の患者は、前後の訪問との間を30日以内にする（超えたら warning）。
+export const LIMIT30_DAYS=30;
+const dayNumber=(day:string)=>Date.UTC(+day.slice(0,4),+day.slice(5,7)-1,+day.slice(8,10))/86400000;
+const shortDay=(day:string)=>`${+day.slice(5,7)}/${+day.slice(8,10)}`;
+export function limit30Warnings(day:string,days:Iterable<string>,drugs:string){
+ const sorted=[...new Set(days)].filter(d=>d!==day).sort(),prev=sorted.filter(d=>d<day).at(-1),next=sorted.find(d=>d>day),note=`30日処方制限${drugs?'（'+drugs+'）':''}があります。`,out:string[]=[];
+ if(prev&&dayNumber(day)-dayNumber(prev)>LIMIT30_DAYS)out.push(`前回の訪問（${shortDay(prev)}）から${dayNumber(day)-dayNumber(prev)}日空きます。${note}`);
+ if(next&&dayNumber(next)-dayNumber(day)>LIMIT30_DAYS)out.push(`次回の訪問（${shortDay(next)}）まで${dayNumber(next)-dayNumber(day)}日空きます。${note}`);
+ return out;
 }
 // 「月2回」「週1回」「隔週」から1か月の訪問回数の目安を出す。読めなければ null。
 export function monthlyRange(frequency:string):{min:number;max:number}|null{
@@ -38,18 +49,18 @@ export function addressOf(p:Doc,facility:Doc|null){const own=String(p.address??'
 const activeStaff=async(env:Env)=>(await list(env.DB,'staff')).filter(s=>s.active&&!s.deleted);
 
 async function patients(env:Env,month:string){
- const from=month+'-01',to=nextMonth(from),now=new Date().toISOString();
+ const from=month+'-01',to=nextMonth(from),now=new Date().toISOString(),today=dateKey(now);
  const [all,facilities,staff,inMonth,last,next]=await Promise.all([list(env.DB,'patients'),list(env.DB,'facilities'),list(env.DB,'staff'),list(env.DB,'appointments','AND cancelled=0 AND patient_id IS NOT NULL AND starts_at>=? AND starts_at<? ORDER BY starts_at',[jstDate(from).toISOString(),jstDate(to).toISOString()]),edgeVisits(env,now,'before'),edgeVisits(env,now,'after')]);
  return all.filter(p=>p.active).sort((a,b)=>String(a.kana||a.name).localeCompare(String(b.kana||b.name),'ja')).map(p=>{
   const facility=facilities.find(f=>f.id===p.facilityId)??null,prefs=effectivePrefs(p as {visitPrefs?:VisitPrefs},facility as {visitPrefs?:VisitPrefs}|null);
   const lastVisit=last.get(p.id),nextVisit=next.get(p.id);
   return {id:p.id,version:p.version,number:p.number,name:p.name,kana:p.kana??'',residence:facility?'施設':'居宅',facility:facility?{id:facility.id,name:facility.name,kana:facility.kana??'',address:facility.address??''}:null,...addressOf(p,facility),area:townName(String(p.address||facility?.address||'')),
-   visitFrequency:p.visitFrequency??'',visitPrefs:(p.visitPrefs as VisitPrefs|undefined)??{preferred:[],ng:[],note:''},facilityVisitPrefs:(facility?.visitPrefs as VisitPrefs|undefined)??null,effectivePrefs:prefs,prefsSummary:prefsSummary(prefs),
-   lastVisit:lastVisit?visit(lastVisit,staff):null,nextAppointment:nextVisit?visit(nextVisit,staff):null,appointmentsInMonth:inMonth.filter(a=>a.patientId===p.id).map(a=>visit(a,staff))};
+   visitFrequency:p.visitFrequency??'',limit30:!!p.limit30,limit30Drugs:String(p.limit30Drugs??''),visitPrefs:(p.visitPrefs as VisitPrefs|undefined)??{preferred:[],ng:[],note:''},facilityVisitPrefs:(facility?.visitPrefs as VisitPrefs|undefined)??null,effectivePrefs:prefs,prefsSummary:prefsSummary(prefs),
+   lastVisit:lastVisit?visit(lastVisit,staff,today):null,nextAppointment:nextVisit?visit(nextVisit,staff,today):null,appointmentsInMonth:inMonth.filter(a=>a.patientId===p.id).map(a=>visit(a,staff,today))};
  });
 }
 
-const planItemSchema=z.object({patientId:z.string().min(1).max(100),date:keySchema,startTime:timeSchema,endTime:timeSchema,staffIds:z.array(z.string().max(100)).min(1).max(20),memo:z.string().max(30000).default(''),mark:z.enum(['','初','往','注']).default(''),allowNg:z.boolean().default(false)});
+const planItemSchema=z.object({patientId:z.string().min(1).max(100),date:keySchema,startTime:timeSchema,endTime:timeSchema,staffIds:z.array(z.string().max(100)).min(1).max(20),memo:z.string().max(30000).default(''),mark:legacyVisitMarkSchema.optional(),marks:visitMarksSchema.optional(),allowNg:z.boolean().default(false)});
 const planSchema=z.object({items:z.array(planItemSchema).min(1,'登録する予定がありません。').max(300,'一度に登録できるのは300件までです。'),dryRun:z.boolean().default(true)});
 type PlanItem=z.infer<typeof planItemSchema>;
 interface Interval {staffIds:string[];start:string;end:string;label:string}
@@ -63,6 +74,11 @@ async function checkPlan(env:Env,actor:Actor,items:PlanItem[],opts:{replacing?:S
  const months=[...new Set([...items.map(i=>i.date.slice(0,7)),...(opts.months??[])])].sort(),rangeFrom=months[0]+'-01',rangeTo=nextMonth(months[months.length-1]+'-01');
  const [patientsList,facilities,staff,inRange]=await Promise.all([list(env.DB,'patients'),list(env.DB,'facilities'),activeStaff(env),list(env.DB,'appointments','AND cancelled=0 AND starts_at>=? AND starts_at<?',[jstDate(rangeFrom).toISOString(),jstDate(rangeTo).toISOString()])]);
  const existing=inRange.filter(a=>!opts.replacing?.has(a.id));
+ // 30日処方制限の患者は、月の範囲の外にある前後の訪問とも比べる。
+ const limited=patientsList.filter(p=>p.limit30&&items.some(i=>i.patientId===p.id)),visitDays=new Map<string,string[]>();
+ if(limited.length){const rows=await list(env.DB,'appointments',`AND cancelled=0 AND patient_id IN (${limited.map(()=>'?').join(',')})`,limited.map(p=>p.id));
+  for(const a of rows)if(!opts.replacing?.has(a.id))visitDays.set(String(a.patientId),[...(visitDays.get(String(a.patientId))??[]),dateKey(String(a.startsAt))]);
+  for(const i of items)if(limited.some(p=>p.id===i.patientId))visitDays.set(i.patientId,[...(visitDays.get(i.patientId)??[]),i.date]);}
  const busy:Interval[]=existing.map(a=>({staffIds:a.staffIds as string[],start:String(a.startsAt),end:String(a.endsAt),label:`既存の予定 ${dateKey(String(a.startsAt))} ${timeKey(String(a.startsAt))}-${timeKey(String(a.endsAt))}`}));
  const booked=new Set(existing.filter(a=>a.patientId).map(a=>a.patientId+'@'+dateKey(String(a.startsAt))));
  const monthly=new Map<string,number>();for(const a of existing)if(a.patientId){const k=a.patientId+'@'+dateKey(String(a.startsAt)).slice(0,7);monthly.set(k,(monthly.get(k)??0)+1);}
@@ -78,6 +94,7 @@ async function checkPlan(env:Env,actor:Actor,items:PlanItem[],opts:{replacing?:S
    const facility=facilities.find(f=>f.id===p.facilityId)??null,prefs=effectivePrefs(p as {visitPrefs?:VisitPrefs},facility as {visitPrefs?:VisitPrefs}|null),slot=slotOf(start);
    if(prefs.ng.some(x=>same(x,slot)))(item.allowNg?warnings:errors).push(`${slotLabel(slot)}はNGです${item.allowNg?'（allowNg で許可）':''}。`);
    else if(prefs.preferred.length&&!prefs.preferred.some(x=>same(x,slot)))warnings.push(`${slotLabel(slot)}は希望の曜日・時間帯ではありません。`);
+   if(p.limit30)warnings.push(...limit30Warnings(item.date,visitDays.get(p.id)??[],String(p.limit30Drugs??'')));
    const key=p.id+'@'+item.date;if(booked.has(key))errors.push('同じ日にこの患者の予定がすでにあります。');booked.add(key);
    const mk=p.id+'@'+item.date.slice(0,7);monthly.set(mk,(monthly.get(mk)??0)+1);
   }
@@ -85,7 +102,7 @@ async function checkPlan(env:Env,actor:Actor,items:PlanItem[],opts:{replacing?:S
   const clash=busy.find(b=>overlaps(b,mine)&&b.staffIds.some(id=>item.staffIds.includes(id)));
   if(clash)errors.push(`担当者の時間が重なっています（${clash.label}）。`);
   busy.push(mine);
-  return {index,patientId:item.patientId,patientName:p?.name??null,date:item.date,startTime:item.startTime,endTime:item.endTime,staff:item.staffIds.map(id=>staffName(staff,id)),errors,warnings};
+  return {index,patientId:item.patientId,patientName:p?.name??null,date:item.date,startTime:item.startTime,endTime:item.endTime,staff:item.staffIds.map(id=>staffName(staff,id)),marks:updateVisitMarks(item),errors,warnings};
  });
  // 訪問回数と月内の件数（既存＋今回）の差は警告にとどめる。
  const frequency:{patientId:string;patientName:string;month:string;count:number;visitFrequency:string}[]=[];
@@ -100,7 +117,7 @@ async function plan(env:Env,actor:Actor,body:Record<string,unknown>){
   const expected=(await revision(env.DB)).revision,check=await checkPlan(env,actor,items);
   const summary={dryRun,ok:check.ok,errorCount:check.results.filter(r=>r.errors.length).length,warningCount:check.results.filter(r=>r.warnings.length).length,items:check.results,frequencyWarnings:check.frequency};
   if(dryRun||!check.ok)return {...summary,created:0};
-  const docs=items.map(i=>makeAppointment(appointmentSchema.parse({patientId:i.patientId,title:'',date:i.date,startTime:i.startTime,endTime:i.endTime,staffIds:i.staffIds,memo:i.memo,mark:i.mark})));
+  const docs=items.map(i=>makeAppointment(appointmentSchema.parse({...i,title:''})));
   const months=[...new Set(items.map(i=>i.date.slice(0,7)))].sort().join(',');
   try{await commit(env.DB,expected,[bulkPut(env.DB,docs.map(doc=>({kind:'appointments',doc})))],actor.id,'POST_agent_plan',months+':'+docs.length);}
   catch(e){if(attempt===0&&e instanceof ApiError&&e.status===409)continue;throw e;}
@@ -108,14 +125,14 @@ async function plan(env:Env,actor:Actor,body:Record<string,unknown>){
  }
 }
 
-// 登録済みの予定の移動（日付・時刻・担当）と取り消し。患者につながった、今日以降の予定だけ。繰り返し予定はその回だけ変わる。
-const changeItemSchema=z.object({id:z.string().min(1).max(100),version:z.number().int().positive(),cancel:z.literal(true).optional(),date:keySchema.optional(),startTime:timeSchema.optional(),endTime:timeSchema.optional(),staffIds:z.array(z.string().max(100)).min(1).max(20).optional(),allowNg:z.boolean().default(false)})
- .refine(x=>!x.cancel||[x.date,x.startTime,x.endTime,x.staffIds].every(v=>v===undefined),'取り消す予定には日付・時刻・担当を指定しないでください。')
- .refine(x=>x.cancel||[x.date,x.startTime,x.endTime,x.staffIds].some(v=>v!==undefined),'変える項目（date, startTime, endTime, staffIds）か cancel を指定してください。');
+// 患者につながった今日以降の予定を、1回ずつ変更・取り消しする。
+const hasScheduleChange=(x:{date?:string;startTime?:string;endTime?:string;staffIds?:string[]})=>
+ x.date!==undefined||x.startTime!==undefined||x.endTime!==undefined||x.staffIds!==undefined;
+const changeItemSchema=z.object({id:z.string().min(1).max(100),version:z.number().int().positive(),cancel:z.literal(true).optional(),date:keySchema.optional(),startTime:timeSchema.optional(),endTime:timeSchema.optional(),staffIds:z.array(z.string().max(100)).min(1).max(20).optional(),marks:visitMarksSchema.optional(),allowNg:z.boolean().default(false)})
+ .refine(x=>!x.cancel||!(hasScheduleChange(x)||x.marks!==undefined),'取り消す予定には日付・時刻・担当・マークを指定しないでください。')
+ .refine(x=>x.cancel||hasScheduleChange(x)||x.marks!==undefined,'変える項目（date, startTime, endTime, staffIds, marks）か cancel を指定してください。');
 const changeSchema=z.object({items:z.array(changeItemSchema).min(1,'変更する予定がありません。').max(300,'一度に変更できるのは300件までです。'),dryRun:z.boolean().default(true)});
 type ChangeItem=z.infer<typeof changeItemSchema>;
-const when=(a:Doc,staff:Doc[])=>({date:dateKey(String(a.startsAt)),startTime:timeKey(String(a.startsAt)),endTime:timeKey(String(a.endsAt)),staff:(a.staffIds as string[]).map(id=>staffName(staff,id))});
-
 async function checkChange(env:Env,actor:Actor,items:ChangeItem[]){
  const today=dateKey(new Date()),seen=new Set<string>();
  const [current,patientsList,staff]=await Promise.all([Promise.all(items.map(i=>get(env.DB,i.id,'appointments'))),list(env.DB,'patients'),list(env.DB,'staff')]);
@@ -128,19 +145,26 @@ async function checkChange(env:Env,actor:Actor,items:ChangeItem[]){
    if(a.version!==item.version)errors.push('予定が変更されています。list_patients か list_appointments で読み直してください。');
    if(dateKey(String(a.startsAt))<today)errors.push('過去の予定は変更できません。');
   }
-  return {a,errors};
+  const changesSchedule=hasScheduleChange(item),startsAt=String(a?.startsAt);
+  const from=a?{date:dateKey(startsAt),startTime:timeKey(startsAt),endTime:timeKey(String(a.endsAt)),staff:(a.staffIds as string[]).map(id=>staffName(staff,id)),marks:visibleVisitMarks({...a,startsAt},today)}:null;
+  const to=a?.patientId&&from&&!item.cancel?{
+   date:item.date??from.date,startTime:item.startTime??from.startTime,endTime:item.endTime??from.endTime,
+   staffIds:item.staffIds??a.staffIds as string[],marks:updateVisitMarks(item,a)
+  }:null;
+  return {a,errors,changesSchedule,from,to};
  });
- const usable=pre.filter(x=>x.a?.patientId).map(x=>x.a!);
- const moves=items.map((item,index)=>({item,index,a:pre[index].a})).filter(x=>!x.item.cancel&&x.a?.patientId);
- const planItems:PlanItem[]=moves.map(({item,a})=>({patientId:String(a!.patientId),date:item.date??dateKey(String(a!.startsAt)),startTime:item.startTime??timeKey(String(a!.startsAt)),endTime:item.endTime??timeKey(String(a!.endsAt)),staffIds:item.staffIds??(a!.staffIds as string[]),memo:'',mark:'',allowNg:item.allowNg}));
- const check=await checkPlan(env,actor,planItems,{replacing:new Set(usable.map(a=>a.id)),months:usable.map(a=>dateKey(String(a.startsAt)).slice(0,7)),patientIds:usable.map(a=>String(a.patientId))});
- const moved=new Map(moves.map((m,i)=>[m.index,{plan:planItems[i],result:check.results[i]}]));
+ const affected=pre.flatMap(({a,changesSchedule},index)=>a?.patientId&&(changesSchedule||items[index].cancel)?[a]:[]);
+ const moves=pre.flatMap(({a,changesSchedule,to},index)=>a&&changesSchedule&&to?[{index,plan:{...to,patientId:String(a.patientId),memo:'',allowNg:items[index].allowNg}}]:[]);
+ const check=affected.length?await checkPlan(env,actor,moves.map(m=>m.plan),{
+  replacing:new Set(affected.map(a=>a.id)),months:affected.map(a=>dateKey(String(a.startsAt)).slice(0,7)),patientIds:affected.map(a=>String(a.patientId))
+ }):null;
+ const checked=new Map(moves.map(({index},i)=>[index,check?.results[i]]));
  const results=items.map((item,index)=>{
-  const {a,errors}=pre[index],m=moved.get(index),p=a?.patientId?patientsList.find(x=>x.id===a.patientId):null;
-  return {index,id:item.id,action:item.cancel?'cancel' as const:'move' as const,patientId:a?.patientId??null,patientName:p?String(p.name??''):null,from:a?when(a,staff):null,
-   to:m?{date:m.plan.date,startTime:m.plan.startTime,endTime:m.plan.endTime,staff:m.result.staff}:null,errors:[...errors,...(m?.result.errors??[])],warnings:m?.result.warnings??[]};
+  const {a,errors,changesSchedule,from,to}=pre[index],m=checked.get(index),p=a?.patientId?patientsList.find(x=>x.id===a.patientId):null;
+  return {index,id:item.id,action:item.cancel?'cancel' as const:changesSchedule?'move' as const:'marks' as const,patientId:a?.patientId??null,patientName:p?String(p.name??''):null,from,
+   to:to?{date:to.date,startTime:to.startTime,endTime:to.endTime,staff:to.staffIds.map(id=>staffName(staff,id)),marks:to.marks}:null,errors:[...errors,...(m?.errors??[])],warnings:m?.warnings??[]};
  });
- return {results,frequency:check.frequency,ok:results.every(r=>!r.errors.length),current:pre.map(x=>x.a),plans:moved};
+ return {results,frequency:check?.frequency??[],ok:results.every(r=>!r.errors.length),pre};
 }
 
 async function change(env:Env,actor:Actor,body:Record<string,unknown>){
@@ -151,10 +175,14 @@ async function change(env:Env,actor:Actor,body:Record<string,unknown>){
   if(dryRun||!check.ok)return {...summary,changed:0};
   const entries:Entry[]=[],months=new Set<string>();
   for(const [index,item] of items.entries()){
-   const a=check.current[index]!;months.add(dateKey(String(a.startsAt)).slice(0,7));
+   const {a,to,changesSchedule}=check.pre[index];
+   if(!a)continue;
+   months.add(dateKey(String(a.startsAt)).slice(0,7));
    if(item.cancel){entries.push(...await remove(env.DB,a,'one'));continue;}
-   const to=check.plans.get(index)!.plan;months.add(to.date.slice(0,7));
-   entries.push({kind:'appointments',doc:{...a,startsAt:jstDate(to.date,to.startTime).toISOString(),endsAt:jstDate(to.date,to.endTime).toISOString(),staffIds:to.staffIds,version:a.version+1,exception:!!a.seriesId}});
+   if(!to)continue;
+   months.add(to.date.slice(0,7));
+   const schedule=changesSchedule?{startsAt:jstDate(to.date,to.startTime).toISOString(),endsAt:jstDate(to.date,to.endTime).toISOString(),staffIds:to.staffIds,exception:!!a.seriesId}:{};
+   entries.push({kind:'appointments',doc:{...a,...schedule,...visitMarkFields(to.marks),version:a.version+1}});
   }
   try{await commit(env.DB,expected,[bulkPut(env.DB,entries)],actor.id,'POST_agent_change',[...months].sort().join(',')+':'+items.length);}
   catch(e){if(attempt===0&&e instanceof ApiError&&e.status===409)continue;throw e;}
@@ -185,7 +213,8 @@ export async function agent(env:Env,actor:Actor,token:ShiftAgentToken,method:str
  if(resource==='appointments'&&!id&&method==='GET'){
   const from=keySchema.parse(params.get('from')),to=keySchema.parse(params.get('to'));assert(to>from&&to<=addDays(from,62),400,'取得期間は1〜62日で指定してください。');
   return snapshot(env.DB,async()=>{const [items,patientsList,staff,facilities]=await Promise.all([list(env.DB,'appointments','AND cancelled=0 AND starts_at>=? AND starts_at<? ORDER BY starts_at',[jstDate(from).toISOString(),jstDate(to).toISOString()]),list(env.DB,'patients'),list(env.DB,'staff'),list(env.DB,'facilities')]);
-   return {from,to,appointments:items.map(a=>{const p=a.patientId?patientsList.find(x=>x.id===a.patientId)??null:null,f=p?facilities.find(x=>x.id===p.facilityId)??null:null;return {...visit(a,staff),patientId:a.patientId??null,patientName:p?String(p.name??''):null,facilityName:f?String(f.name??''):null,address:p?addressOf(p,f).address:'',title:a.title??''};})};});
+   const today=dateKey(new Date());
+   return {from,to,appointments:items.map(a=>{const p=a.patientId?patientsList.find(x=>x.id===a.patientId)??null:null,f=p?facilities.find(x=>x.id===p.facilityId)??null:null;return {...visit(a,staff,today),patientId:a.patientId??null,patientName:p?String(p.name??''):null,facilityName:f?String(f.name??''):null,address:p?addressOf(p,f).address:'',title:a.title??''};})};});
  }
  if(resource==='appointments'&&id==='plan'&&!operation&&method==='POST')return plan(env,actor,body??{});
  if(resource==='appointments'&&id==='change'&&!operation&&method==='POST')return change(env,actor,body??{});

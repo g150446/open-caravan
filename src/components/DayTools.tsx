@@ -29,7 +29,7 @@ export function CopyAppointments({day,title,items,masters,describe,revision,api,
   <label className="check"><input type="checkbox" checked={copyMemo} onChange={e=>CM(e.target.checked)}/>予定メモも複製する</label>
   <p className="confirm-text"><strong>{targets.length}件</strong> を <strong>{exportDayLabel(date)}</strong> に複製します。</p>
   <ul className="delete-list">{targets.map(a=><li key={a.id}>{describe(a)}</li>)}</ul>
-  <p className="hint">同じ時刻の単発予定として作ります（繰り返しにはなりません）。複製先に同じ患者・同じ時刻の予定があるものは複製しません。初・往・注のマークは複製しません。</p>
+  <p className="hint">同じ時刻の単発予定として作ります（繰り返しにはなりません）。複製先に同じ患者・同じ時刻の予定があるものは複製しません。複製先のマークは未選択になります。</p>
   <p className="hint error-text">※複製した予定は元に戻せません。不要な分は個別か一括削除で消してください。</p>
   <div className="form-footer"><button type="button" onClick={onClose}>キャンセル</button><button className="primary" disabled={busy||!targets.length}>{busy?'複製中…':`${targets.length}件を複製する`}</button></div></form>;
 }

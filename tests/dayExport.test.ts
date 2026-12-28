@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {dayCsv,dayPrintHtml,exportSections} from '../src/lib/dayExport';
+import {dayCsv,dayPrintHtml,exportSections,type ExportOptions} from '../src/lib/dayExport';
 import {jstDate} from '../src/lib/date';
 import type {Appointment,Masters} from '../src/models';
 const day='2026-11-19';
@@ -43,4 +43,19 @@ test('next visit date and days until it appear in csv and print, with the year w
  const html=dayPrintHtml(day,items,m,{columns:['next','until'],split:false,nextVisits});
  assert.ok(html.includes('次回訪問日')&&html.includes('次回まで')&&html.includes('11/26(木)')&&html.includes('7日後'));
  assert.ok(!dayPrintHtml(day,items,m,{columns:['next','until'],split:false}).includes('日後'));
+});
+
+test('CSV and print stop showing only the blood draw mark at midnight in Japan',t=>{
+ t.mock.timers.enable({apis:['Date'],now:jstDate(day,'23:59')});
+ const marked=[ap('a','09:00','p1',['d'],{marks:['往','注','採']})];
+ const options:ExportOptions={columns:['mark'],split:false};
+ const csv=()=>dayCsv(day,marked,m,options);
+ const html=()=>dayPrintHtml(day,marked,m,options);
+ assert.ok(csv().includes('往（往診）・注（注射予定）・採（採血予定）'));
+ assert.ok(html().includes('往（往診）・注（注射予定）・採（採血予定）'));
+ t.mock.timers.tick(60000);
+ for(const output of [csv(),html()]){
+  assert.ok(output.includes('往（往診）・注（注射予定）'));
+  assert.ok(!output.includes('採血予定'));
+ }
 });

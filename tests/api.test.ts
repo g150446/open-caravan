@@ -116,6 +116,39 @@ let r=await f.mutate('appointments','POST',{patientId:p.id,title:'',date:day,sta
 let a=(await f.call(`appointments?from=${day}&to=${addDays(day,21)}`)).data.data;a=a.filter((x:any)=>!x.cancelled).sort((x:any,y:any)=>x.startsAt.localeCompare(y.startsAt));assert.deepEqual(a.map((x:any)=>x.mark),['初','','']);
 r=await f.mutate('appointments/'+a[1].id,'PATCH',{patientId:p.id,title:'',date:addDays(day,7),startTime:'09:00',endTime:'09:30',staffIds:[admin.id],memo:'',mark:'注',version:a[1].version});assert.equal(r.res.status,200,JSON.stringify(r.data));a=(await f.call(`appointments?from=${day}&to=${addDays(day,21)}`)).data.data.filter((x:any)=>!x.cancelled).sort((x:any,y:any)=>x.startsAt.localeCompare(y.startsAt));assert.deepEqual(a.map((x:any)=>x.mark),['初','注','']);
 r=await f.mutate('appointments','POST',{patientId:p.id,title:'',date:day,startTime:'10:00',endTime:'10:30',staffIds:[admin.id],memo:'',mark:'X'});assert.equal(r.res.status,400);f.db.close();});
+test('multiple marks are saved per occurrence and old edits preserve the other marks',async t=>{
+ const f=fixture();t.after(()=>f.db.close());const admin=await f.initialize();
+ const patient=await f.mutate('patients','POST',{number:'MULTI',name:'マーク患者',address:'',movacalUrl:'',facilityId:null});
+ const date=addDays(weekStart(dateKey(new Date())),7);
+ const input={patientId:patient.data.id,title:'',date,startTime:'09:00',endTime:'09:30',staffIds:[admin.id],memo:''};
+ const repeat={recurrence:{kind:'weekly',interval:1,weekdays:[1],ordinals:[]},endDate:addDays(date,14)};
+ const appointments=async()=>(await f.call(`appointments?from=${date}&to=${addDays(date,21)}`)).data.data;
+ const patch=async(a:any,changes:object)=>f.mutate('appointments/'+a.id,'PATCH',{...input,date:dateKey(a.startsAt),version:a.version,...changes});
+ const created=await f.mutate('appointments','POST',{...input,...repeat,marks:['初','往','注','採']});
+ assert.equal(created.res.status,200,JSON.stringify(created.data));
+ let [first,second,third]=await appointments();
+ assert.deepEqual([first.marks,second.marks,third.marks],[['初','往','注','採'],[],[]]);
+ // Simulate a record from before the marks array existed.
+ f.db.raw.prepare("UPDATE records SET data=json_set(json_remove(data,'$.marks'),'$.mark','往') WHERE id=?").run(second.id);
+ [first,second,third]=await appointments();
+ assert.equal(second.mark,'往');assert.equal(second.marks,undefined);
+ assert.equal((await patch(second,{marks:['往','採']})).res.status,200);
+ assert.equal((await patch(first,{mark:'注'})).res.status,200);
+ [first,second,third]=await appointments();
+ assert.equal(first.mark,'注');assert.deepEqual(first.marks,['注','往','採']);
+ assert.equal(second.exception,false);assert.deepEqual(second.marks,['往','採']);
+ assert.equal((await patch(first,{...repeat,scope:'future',marks:['往'],startTime:'10:00',endTime:'10:30'})).res.status,200);
+ [first,second,third]=await appointments();
+ assert.deepEqual([first.marks,second.marks,third.marks],[['往'],['往','採'],[]]);
+ // If rebuilding the series removes the edited visit, keep marks on the surviving visits.
+ assert.equal((await patch(first,{...repeat,date:addDays(date,7),scope:'future',marks:['初','注'],startTime:'10:00',endTime:'10:30'})).res.status,200);
+ [second,third]=await appointments();
+ assert.deepEqual([second.marks,third.marks],[['往','採'],[]]);
+ assert.equal((await patch(second,{marks:[],startTime:'10:00',endTime:'10:30'})).res.status,200);
+ assert.deepEqual((await appointments())[0].marks,[]);
+ assert.equal((await f.mutate('appointments','POST',{...input,marks:['採','採']})).res.status,400);
+ assert.equal((await f.mutate('appointments','POST',{...input,patientId:null,title:'院内会議',marks:['採']})).res.status,400);
+});
 test('visit preferences and pharmacies are saved on patients and facilities',async()=>{const f=fixture();await f.initialize();
  let r=await f.mutate('pharmacies','POST',{name:'みどり薬局',address:'札幌市中央区1-1',phone:'011-123-4567',fax:'011-123-4568',openDays:[1,2,3,4,5,6],holidayClosed:true,hours:'平日 9:00〜18:00'});assert.equal(r.res.status,200,JSON.stringify(r.data));const pharmacyId=r.data.id;
  assert.equal((await f.mutate('pharmacies','POST',{name:'英字FAX',fax:'abc'})).res.status,400);
@@ -193,4 +226,19 @@ test('next visits return each patient\'s first appointment after the given day',
  let n=await f.call(`appointments/next-visits?after=${day}&patients=${p.id},missing`);assert.equal(n.res.status,200,JSON.stringify(n.data));assert.deepEqual(Object.keys(n.data.data),[p.id]);assert.equal(dateKey(n.data.data[p.id]),addDays(day,7));
  n=await f.call(`appointments/next-visits?after=${addDays(day,14)}&patients=${p.id}`);assert.deepEqual(n.data.data,{});
  assert.equal((await f.call(`appointments/next-visits?after=bad&patients=${p.id}`)).res.status,400);
+});
+
+test('patient 30-day prescription limit persists and survives legacy saves and CSV updates',async()=>{
+ const f=fixture();await f.initialize();const input={number:'LIM001',name:'架空患者',kana:'',address:'',movacalUrl:'',handover:'',facilityId:null};
+ assert.equal((await f.mutate('patients','POST',input)).res.status,200);
+ let p=(await f.call('bootstrap')).data.data.patients[0];assert.equal(p.limit30,false);assert.equal(p.limit30Drugs,'');
+ assert.equal((await f.mutate('patients/'+p.id,'PATCH',{...input,version:p.version,limit30:true,limit30Drugs:' 架空薬A '})).res.status,200);
+ p=(await f.call('bootstrap')).data.data.patients[0];assert.equal(p.limit30,true);assert.equal(p.limit30Drugs,'架空薬A');
+ // 項目を送らない古い画面からの保存では残る。
+ assert.equal((await f.mutate('patients/'+p.id,'PATCH',{...input,version:p.version})).res.status,200);p=(await f.call('bootstrap')).data.data.patients[0];assert.equal(p.limit30,true);assert.equal(p.limit30Drugs,'架空薬A');
+ const r=await f.call('imports/patients/start','POST',{revision:f.revision});const id=r.data.id;
+ await f.call('imports/patients/preview','POST',{id,chunk:0,rows:[['LIM001','架空患者','','','','','']]});
+ assert.equal((await f.call('imports/patients/commit','POST',{id})).res.status,200);p=(await f.call('bootstrap')).data.data.patients[0];assert.equal(p.limit30,true);assert.equal(p.limit30Drugs,'架空薬A');
+ const rev=(await f.call('changes')).data.revision;assert.equal((await f.call('patients/'+p.id,'PATCH',{...input,version:p.version,limit30Drugs:'x'.repeat(201),revision:rev})).res.status,400);
+ assert.equal((await f.call('patients/'+p.id,'PATCH',{...input,version:p.version,limit30:false,revision:rev})).res.status,200);assert.equal((await f.call('bootstrap')).data.data.patients[0].limit30,false);f.db.close();
 });

@@ -3,7 +3,7 @@
 import type {Appointment,Masters} from '../models';
 import {dateKey,timeKey} from './date';
 import {encodeCsv} from './csv';
-import {markLabel} from './visitMark';
+import {markLabel,visibleVisitMarks} from './visitMark';
 
 export type ExportColumn='time'|'mark'|'number'|'kana'|'facility'|'address'|'frequency'|'next'|'until'|'memo'|'handover';
 export const exportColumns:{key:ExportColumn;label:string;checked:boolean}[]=[
@@ -38,11 +38,11 @@ export function exportSections(items:Appointment[],m:Masters,split:boolean):Expo
 // 次回訪問日は「12/24(木)」、出力日と年が違えば「2027/1/7(木)」。日数は出力日からの暦日。
 export function nextVisitLabel(day:string,next:string){const k=dateKey(next),d=new Date(k+'T00:00:00Z');return `${k.slice(0,4)!==day.slice(0,4)?d.getUTCFullYear()+'/':''}${d.getUTCMonth()+1}/${d.getUTCDate()}(${weekdays[d.getUTCDay()]})`;}
 export const daysUntil=(day:string,next:string)=>Math.round((Date.parse(dateKey(next)+'T00:00:00Z')-Date.parse(day+'T00:00:00Z'))/86400000);
-function cell(a:Appointment,key:ExportColumn,m:Masters,day:string,o:ExportOptions):string{
+function cell(a:Appointment,key:ExportColumn,m:Masters,day:string,o:ExportOptions,today:string):string{
  const p=m.patients.find(x=>x.id===a.patientId),f=m.facilities.find(x=>x.id===p?.facilityId),next=p?o.nextVisits?.[p.id]:undefined;
  switch(key){
   case 'time':return `${timeKey(a.startsAt)}〜${timeKey(a.endsAt)}`;
-  case 'mark':return a.mark?`${a.mark}（${markLabel[a.mark]}）`:'';
+  case 'mark':return visibleVisitMarks(a,today).map(m=>`${m}（${markLabel[m]}）`).join('・');
   case 'number':return p?.number??'';
   case 'kana':return p?.kana??'';
   case 'facility':return p?(f?.name??'居宅'):'';
@@ -60,18 +60,18 @@ const nameOf=(a:Appointment,m:Masters)=>m.patients.find(x=>x.id===a.patientId)?.
 const ordered=(columns:ExportColumn[])=>exportColumns.map(c=>c.key).filter(k=>columns.includes(k));
 
 export function dayCsv(day:string,items:Appointment[],m:Masters,o:ExportOptions){
- const cols=ordered(o.columns);
+ const cols=ordered(o.columns),today=dateKey(new Date());
  const rows=[['日付',...(o.split?['区分']:[]),'担当スタッフ','患者名・予定名',...cols.map(label)]];
- for(const s of exportSections(items,m,o.split))for(const a of s.items)rows.push([day,...(o.split?[s.part]:[]),s.staff,nameOf(a,m),...cols.map(k=>cell(a,k,m,day,o))]);
+ for(const s of exportSections(items,m,o.split))for(const a of s.items)rows.push([day,...(o.split?[s.part]:[]),s.staff,nameOf(a,m),...cols.map(k=>cell(a,k,m,day,o,today))]);
  return encodeCsv(rows);
 }
 
 const esc=(s:string)=>s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!));
 // A4 に印刷する前提の独立した HTML。スクリプトは入れず、印刷は呼び出し側から window.print() する。
 export function dayPrintHtml(day:string,items:Appointment[],m:Masters,o:ExportOptions,office=''){
- const cols=ordered(o.columns),title=`${exportDayLabel(day)} 訪問予定`;
+ const cols=ordered(o.columns),today=dateKey(new Date()),title=`${exportDayLabel(day)} 訪問予定`;
  const sections=exportSections(items,m,o.split);
- const body=sections.map((s,i)=>`<section${o.split&&i>0&&s.part!==sections[i-1].part?' class="break"':''}><h2>${esc(s.staff)}${s.part?` <span>${s.part}</span>`:''}<small>${s.items.length}件</small></h2><table><thead><tr><th class="no">#</th><th>患者名・予定名</th>${cols.map(k=>`<th class="c-${k}">${label(k)}</th>`).join('')}</tr></thead><tbody>${s.items.map((a,j)=>`<tr><td class="no">${j+1}</td><td class="name">${esc(nameOf(a,m))}</td>${cols.map(k=>`<td class="c-${k}">${esc(cell(a,k,m,day,o))}</td>`).join('')}</tr>`).join('')}</tbody></table></section>`).join('');
+ const body=sections.map((s,i)=>`<section${o.split&&i>0&&s.part!==sections[i-1].part?' class="break"':''}><h2>${esc(s.staff)}${s.part?` <span>${s.part}</span>`:''}<small>${s.items.length}件</small></h2><table><thead><tr><th class="no">#</th><th>患者名・予定名</th>${cols.map(k=>`<th class="c-${k}">${label(k)}</th>`).join('')}</tr></thead><tbody>${s.items.map((a,j)=>`<tr><td class="no">${j+1}</td><td class="name">${esc(nameOf(a,m))}</td>${cols.map(k=>`<td class="c-${k}">${esc(cell(a,k,m,day,o,today))}</td>`).join('')}</tr>`).join('')}</tbody></table></section>`).join('');
  return `<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>${esc(title)}</title><style>
 @page{size:A4;margin:12mm}*{box-sizing:border-box}body{font-family:-apple-system,'Hiragino Kaku Gothic ProN','Noto Sans JP',sans-serif;color:#222;font-size:11px;margin:0;padding:16px}
 header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:2px solid #222;padding-bottom:6px;margin-bottom:12px}h1{font-size:18px;margin:0}header small{color:#555}

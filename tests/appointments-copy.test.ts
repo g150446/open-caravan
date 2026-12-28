@@ -21,11 +21,13 @@ const ref=(items:any[])=>items.map(a=>({id:a.id,version:a.version}));
 
 test('bulk copy duplicates a day at the same times, keeps the source and skips what is already there',async()=>{
  const f=await fixture();const to=addDays(f.day,7);
- await f.add(f.day,'午前の訪問','09:00',f.patient,{mark:'初'});await f.add(f.day,'午後の会議','14:00');
+ await f.add(f.day,'午前の訪問','09:00',f.patient,{marks:['初','採']});await f.add(f.day,'午後の会議','14:00');
  const src=await f.onDay(f.day);
  const r=await f.call('appointments/bulk-copy','POST',{items:ref(src),date:to});assert.equal(r.status,200,JSON.stringify(r.data));
  assert.deepEqual([r.data.copied,r.data.skipped],[2,0]);
  const copied=await f.onDay(to);
+ assert.deepEqual(src[0].marks,['初','採']);
+ assert.ok(copied.every(a=>!a.marks?.length));
  assert.deepEqual(copied.map(a=>[timeKey(a.startsAt),timeKey(a.endsAt),a.title,a.patientId,a.memo,a.mark,a.seriesId]),[['09:00','09:30','午前の訪問',f.patient,'メモ 午前の訪問','',null],['14:00','14:30','午後の会議',null,'メモ 午後の会議','',null]]);
  assert.ok(copied.every(a=>!src.some(s=>s.id===a.id)));
  assert.equal((await f.onDay(f.day)).length,2);

@@ -1,7 +1,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';import {readFileSync,readdirSync} from 'node:fs';
 import {SQLite} from '../scripts/sqlite';import sourceWorker from '../worker/index';import type {Env} from '../worker/types';
-import {addDays,dateKey,nextMonth} from '../src/lib/date';
-import {monthlyRange} from '../worker/agent';
+import {addDays,dateKey,jstDate,nextMonth} from '../src/lib/date';
+import {limit30Warnings,monthlyRange} from '../worker/agent';
 import {toolRequest} from '../scripts/mcp';
 const worker=process.env.TEST_BUNDLE?(await import('../build/worker.js' as string)).default:sourceWorker;
 
@@ -22,6 +22,53 @@ async function fixture(){
 const month=nextMonth(dateKey(new Date())).slice(0,7);
 // 来月の最初の指定曜日（0=日）。
 function weekdayIn(m:string,weekday:number,nth=0){let d=m+'-01';while(new Date(d+'T00:00:00Z').getUTCDay()!==weekday)d=addDays(d,1);return addDays(d,nth*7);}
+
+test('agent marks preview and save independently of scheduling, and blood draw expires at midnight',async t=>{
+ const day='2026-12-19',nextDay=addDays(day,1),later=addDays(day,2);
+ t.mock.timers.enable({apis:['Date'],now:jstDate(day,'23:59')});
+ const f=await fixture();t.after(()=>f.db.close());
+ const secret=(await f.call(`staff/${f.agentId}/api-tokens`,'POST',{name:'mac-mcp'})).data.secret;
+ const patient=await f.mutate('patients','POST',{number:'MARKS',name:'マーク患者',address:'',movacalUrl:'',facilityId:null,visitPrefs:{preferred:[],ng:[{weekday:6,part:'am'}]}});
+ assert.equal(patient.res.status,200,JSON.stringify(patient.data));
+ const plan=(items:object[],dryRun?:boolean)=>f.bearer(secret,'agent/appointments/plan','POST',{items,dryRun});
+ const change=(items:object[],dryRun?:boolean)=>f.bearer(secret,'agent/appointments/change','POST',{items,dryRun});
+ const listed=async()=>(await f.bearer(secret,`agent/appointments?from=${day}&to=${addDays(later,1)}`)).data.data.appointments;
+ const input={patientId:patient.data.id,date:day,startTime:'09:00',endTime:'09:30',staffIds:[f.nurseId],marks:['往','採'],allowNg:true};
+ const preview=await plan([input]);
+ assert.equal(preview.data.created,0);assert.deepEqual(preview.data.items[0].marks,['往','採']);
+ assert.deepEqual(await listed(),[]);
+ const created=await plan([input,{...input,date:nextDay,marks:['採']}],false);
+ assert.equal(created.data.created,2,JSON.stringify(created.data));
+ let [first,second]=await listed();
+ assert.deepEqual(first.marks,['往','採']);assert.equal(first.mark,'往');
+ const item={id:first.id,version:first.version,marks:['初','往','注','採']};
+ const check=await change([item]);
+ assert.equal(check.data.ok,true);assert.equal(check.data.changed,0);
+ assert.equal(check.data.items[0].action,'marks');
+ assert.deepEqual(check.data.items[0].from.marks,['往','採']);
+ assert.deepEqual(check.data.items[0].to.marks,item.marks);
+ assert.deepEqual((await listed())[0].marks,['往','採']);
+ const clash=await change([item,{id:second.id,version:second.version,date:day,allowNg:true}],false);
+ assert.equal(clash.data.changed,0);assert.match(clash.data.items[1].errors.join(),/重なって/);
+ assert.deepEqual((await listed())[0].marks,['往','採']);
+ const saved=await change([item,{id:second.id,version:second.version,date:later}],false);
+ assert.equal(saved.data.changed,2,JSON.stringify(saved.data));
+ [first,second]=await listed();
+ assert.deepEqual(first.marks,item.marks);assert.equal(first.startTime,'09:00');
+ assert.equal(second.date,later);assert.deepEqual(second.marks,['採']);
+ assert.equal((await change([{...item,version:first.version,cancel:true}])).res.status,400);
+ assert.equal((await change([{...item,marks:[]}],false)).data.changed,0);
+ assert.deepEqual((await listed())[0].marks,item.marks);
+ t.mock.timers.tick(60000);
+ [first,second]=await listed();
+ assert.deepEqual(first.marks,['初','往','注']);
+ assert.deepEqual(second.marks,['採']);
+ const patients=(await f.bearer(secret,`agent/patients?month=${day.slice(0,7)}`)).data.data.patients;
+ assert.deepEqual(patients[0].lastVisit.marks,['初','往','注']);
+ assert.deepEqual(patients[0].nextAppointment.marks,['採']);
+ const cleared=await change([{id:second.id,version:second.version,marks:[]}],false);
+ assert.equal(cleared.data.changed,1);assert.deepEqual((await listed())[1].marks,[]);
+});
 
 test('API tokens: admin-only issue, shown once, usable only on /api/agent, revocable',async t=>{
  const f=await fixture();t.after(()=>f.db.close());
@@ -127,7 +174,7 @@ test('agent change: move and cancel existing visits with the same checks, atomic
  const before=snapshot();
  let res=await f.bearer(secret,'agent/appointments/change','POST',{items:[{id:a1.id,version:a1.version,startTime:'09:15',endTime:'09:45'}]});
  assert.equal(res.res.status,200,JSON.stringify(res.data));assert.equal(res.data.ok,true,JSON.stringify(res.data));assert.equal(res.data.changed,0);assert.equal(snapshot(),before);
- assert.deepEqual(res.data.items[0].from,{date:mon,startTime:'09:00',endTime:'09:30',staff:['看護師A']});assert.deepEqual(res.data.items[0].to,{date:mon,startTime:'09:15',endTime:'09:45',staff:['看護師A']});assert.equal(res.data.items[0].patientName,'患者一');
+ assert.deepEqual(res.data.items[0].from,{date:mon,startTime:'09:00',endTime:'09:30',staff:['看護師A'],marks:[]});assert.deepEqual(res.data.items[0].to,{date:mon,startTime:'09:15',endTime:'09:45',staff:['看護師A'],marks:[]});assert.equal(res.data.items[0].patientName,'患者一');
  // error が1件でもあれば何も変えない: NG、担当の重なり、同じ日の重複、一般予定、古い version、同じ予定2回。
  res=await f.bearer(secret,'agent/appointments/change','POST',{dryRun:false,items:[
   {id:a1.id,version:a1.version,date:wed},
@@ -287,4 +334,31 @@ test('MCP tools map to agent API requests',()=>{
  assert.deepEqual(toolRequest('plan_appointments',{items:[]}),{method:'POST',path:'agent/appointments/plan',body:{items:[],dryRun:true}});
  assert.deepEqual(toolRequest('change_appointments',{items:[{id:'x',version:1,cancel:true}]}),{method:'POST',path:'agent/appointments/change',body:{items:[{id:'x',version:1,cancel:true}],dryRun:true}});
  assert.deepEqual(toolRequest('update_visit_prefs',{patientId:'a/b',visitFrequency:'月1回',version:3}),{method:'PATCH',path:'agent/patients/a%2Fb/visit-prefs',body:{visitFrequency:'月1回',version:3}});
+});
+
+test('limit30Warnings: warns only when the gap to the previous or next visit is over 30 days',()=>{
+ assert.deepEqual(limit30Warnings('2027-01-31',['2027-01-01'],''),[]);
+ assert.deepEqual(limit30Warnings('2027-02-01',['2027-01-01'],'架空薬A'),['前回の訪問（1/1）から31日空きます。30日処方制限（架空薬A）があります。']);
+ assert.deepEqual(limit30Warnings('2027-01-01',['2027-02-01','2026-12-20'],''),['次回の訪問（2/1）まで31日空きます。30日処方制限があります。']);
+ // 前回は直前の訪問だけを見る。同じ日は数えない。
+ assert.deepEqual(limit30Warnings('2027-03-01',['2027-01-01','2027-02-10','2027-03-01'],''),[]);
+ assert.deepEqual(limit30Warnings('2027-03-01',[],''),[]);
+});
+
+test('agent plan: 30-day prescription limit warns on long gaps, list_patients exposes it',async t=>{
+ const f=await fixture();t.after(()=>f.db.close());
+ const secret=(await f.call(`staff/${f.agentId}/api-tokens`,'POST',{name:'mac-mcp'})).data.secret;
+ const limited=(await f.mutate('patients','POST',{number:'L1',name:'架空 制限',address:'東京都千代田区',movacalUrl:'',facilityId:null,limit30:true,limit30Drugs:'架空薬A'})).data.id;
+ const plain=(await f.mutate('patients','POST',{number:'L2',name:'架空 通常',address:'東京都港区',movacalUrl:'',facilityId:null})).data.id;
+ const first=month+'-01',item=(patientId:string,date:string)=>({patientId,date,startTime:patientId===plain?'10:00':'09:00',endTime:patientId===plain?'10:30':'09:30',staffIds:[f.nurseId]});
+ let res=await f.bearer(secret,'agent/appointments/plan','POST',{items:[item(limited,first),item(limited,addDays(first,31)),item(plain,first),item(plain,addDays(first,31))]});
+ assert.equal(res.res.status,200,JSON.stringify(res.data));assert.equal(res.data.ok,true,JSON.stringify(res.data.items.map((x:any)=>x.errors)));
+ const w=res.data.items.map((x:any)=>x.warnings.join(''));
+ assert.match(w[0],/次回の訪問.*31日空きます.*架空薬A/);assert.match(w[1],/前回の訪問.*31日空きます/);assert.equal(w[2],'');assert.equal(w[3],'');
+ // 既存の予定（登録済み）とも比べる。30日ちょうどは警告しない。
+ res=await f.bearer(secret,'agent/appointments/plan','POST',{dryRun:false,items:[item(limited,first)]});assert.equal(res.data.created,1,JSON.stringify(res.data));
+ res=await f.bearer(secret,'agent/appointments/plan','POST',{items:[item(limited,addDays(first,30))]});assert.deepEqual(res.data.items[0].warnings,[]);
+ res=await f.bearer(secret,'agent/appointments/plan','POST',{items:[item(limited,addDays(first,40))]});assert.match(res.data.items[0].warnings.join(''),/前回の訪問.*40日空きます/);
+ const ps=(await f.bearer(secret,`agent/patients?month=${month}`)).data.data.patients;
+ assert.equal(ps.find((x:any)=>x.number==='L1').limit30,true);assert.equal(ps.find((x:any)=>x.number==='L1').limit30Drugs,'架空薬A');assert.equal(ps.find((x:any)=>x.number==='L2').limit30,false);
 });

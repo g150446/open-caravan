@@ -134,7 +134,7 @@ async function api(req:Request,env:Env,url:URL):Promise<Response>{
  const startsAt=jstDate(date,timeKey(String(a.startsAt))).toISOString(),endsAt=jstDate(date,timeKey(String(a.endsAt))).toISOString(),ids=staffIds??(a.staffIds as string[]);
  if(a.patientId&&taken.has(a.patientId+'@'+startsAt)){skipped++;continue;}
  await references(env.DB,{patientId:a.patientId as string|null,staffIds:ids});if(a.patientId)taken.add(a.patientId+'@'+startsAt);
- entries.push({kind:resource,doc:{id:crypto.randomUUID(),version:1,patientId:a.patientId,title:a.title,staffIds:ids,memo:copyMemo?a.memo:'',mark:'',startsAt,endsAt,seriesId:null,occurrenceDate:null,exception:false,cancelled:false}});}
+ entries.push({kind:resource,doc:{id:crypto.randomUUID(),version:1,patientId:a.patientId,title:a.title,staffIds:ids,memo:copyMemo?a.memo:'',mark:'',marks:[],startsAt,endsAt,seriesId:null,occurrenceDate:null,exception:false,cancelled:false}});}
  assert(entries.length,409,'複製先の日に同じ予定がすでにあります。');
  entity=date+':'+entries.length;result={copied:entries.length,skipped};
  }else if(resource==='settings'&&!id&&method==='PATCH'){
@@ -172,7 +172,7 @@ async function api(req:Request,env:Env,url:URL):Promise<Response>{
  let data:Record<string,unknown>;const pharmacyExists=async(d:Record<string,unknown>)=>{if(d.pharmacyId)assert(await get(env.DB,String(d.pharmacyId),'pharmacies'),400,'薬局がありません。');};
  if(resource==='patients'){
  if(operation==='handover'&&current)data={...current,handover:z.string().max(30000).parse(b.handover)};
- else{assert(!operation,405,'操作できません。');const links=Object.fromEntries(patientOrganizationLinks.map(({field})=>[field,b[field]===undefined?current?.[field]??null:b[field]]));data=patientSchema.parse({...b,...kept(b,current),...links,phoneContacts:b.phoneContacts===undefined?current?.phoneContacts:b.phoneContacts,visitFrequency:b.visitFrequency===undefined?(current?.visitFrequency??''):b.visitFrequency,bankTransfer:b.bankTransfer===undefined?(current?.bankTransfer??'NOT_SUBMITTED'):b.bankTransfer});if(data.facilityId)assert(await get(env.DB,String(data.facilityId),'facilities'),400,'施設がありません。');await pharmacyExists(data);
+ else{assert(!operation,405,'操作できません。');const links=Object.fromEntries(patientOrganizationLinks.map(({field})=>[field,b[field]===undefined?current?.[field]??null:b[field]]));data=patientSchema.parse({...b,...kept(b,current),...links,phoneContacts:b.phoneContacts===undefined?current?.phoneContacts:b.phoneContacts,visitFrequency:b.visitFrequency===undefined?(current?.visitFrequency??''):b.visitFrequency,bankTransfer:b.bankTransfer===undefined?(current?.bankTransfer??'NOT_SUBMITTED'):b.bankTransfer,limit30:b.limit30===undefined?(current?.limit30??false):b.limit30,limit30Drugs:b.limit30Drugs===undefined?(current?.limit30Drugs??''):b.limit30Drugs});if(data.facilityId)assert(await get(env.DB,String(data.facilityId),'facilities'),400,'施設がありません。');await pharmacyExists(data);
  for(const {kind,field} of patientOrganizationLinks){if(data[field])assert(await get(env.DB,String(data[field]),kind),400,organizationLabels[kind]+'がありません。');}
  }
  }else if(resource==='facilities'){assert(!operation,405,'操作できません。');data=facilitySchema.parse({...Object.fromEntries(['kana','phone','fax'].map(field=>[field,current?.[field]])),...b,...kept(b,current)});await pharmacyExists(data);}
