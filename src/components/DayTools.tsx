@@ -36,11 +36,11 @@ export function CopyAppointments({day,title,items,masters,describe,revision,api,
 
 export function ExportDay({api,day,title,items,masters,officeName,onClose}:{api:Api;day:string;title:string;items:Appointment[];masters:Masters;officeName:string;onClose:()=>void}){
  const [columns,C]=useState<ExportColumn[]>(exportColumns.filter(c=>c.checked).map(c=>c.key)),[split,SP]=useState(false),[format,FM]=useState<'print'|'csv'>('print'),[error,E]=useState('');
- // 次回訪問日は表示中の期間の外にあることが多いので、開いたときにサーバーから取っておく（送信時に待つとポップアップがブロックされる）。
+ // 次回訪問日時は表示中の期間の外にあることが多いので、開いたときにサーバーから取っておく（送信時に待つとポップアップがブロックされる）。
  const [nextVisits,NV]=useState<Record<string,string>|null>(null);
  const patientIds=[...new Set(items.map(a=>a.patientId).filter((x):x is string=>!!x))].join(',');
  useEffect(()=>{let live=true;NV(null);if(!patientIds){NV({});return;}
-  api(`appointments/next-visits?after=${day}&patients=${encodeURIComponent(patientIds)}`).then(r=>{if(live)NV(r.data);}).catch(e=>{if(live){NV({});E('次回訪問日を取得できませんでした（次回の欄は空欄で出力されます）: '+(e as Error).message);}});
+  api(`appointments/next-visits?after=${day}&patients=${encodeURIComponent(patientIds)}`).then(r=>{if(live)NV(r.data);}).catch(e=>{if(live){NV({});E('次回訪問日時を取得できませんでした（次回の欄は空欄で出力されます）: '+(e as Error).message);}});
   return()=>{live=false;};},[api,day,patientIds]);
  const submit=(e:React.FormEvent)=>{e.preventDefault();E('');const o={columns,split,nextVisits:nextVisits??{}};
   if(format==='csv'){const url=URL.createObjectURL(new Blob([dayCsv(day,items,masters,o)],{type:'text/csv;charset=utf-8'}));const link=document.createElement('a');link.href=url;link.download=exportFileName(day);document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);onClose();return;}

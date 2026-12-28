@@ -9,7 +9,7 @@ export type ExportColumn='time'|'mark'|'number'|'kana'|'facility'|'address'|'fre
 export const exportColumns:{key:ExportColumn;label:string;checked:boolean}[]=[
  {key:'time',label:'時間',checked:true},{key:'mark',label:'マーク',checked:true},{key:'number',label:'患者番号',checked:true},{key:'kana',label:'ふりがな',checked:false},
  {key:'facility',label:'居宅・施設',checked:true},{key:'address',label:'住所',checked:false},{key:'frequency',label:'訪問回数',checked:false},
- {key:'next',label:'次回訪問日',checked:true},{key:'until',label:'次回まで',checked:true},
+ {key:'next',label:'次回訪問日時',checked:true},{key:'until',label:'次回まで',checked:true},
  {key:'memo',label:'予定メモ',checked:true},{key:'handover',label:'申し送り',checked:false}];
 // nextVisits: 患者ID → 出力日の翌日以降で最初の予定の開始日時（サーバーの appointments/next-visits）。
 export interface ExportOptions {columns:ExportColumn[];split:boolean;nextVisits?:Record<string,string>;}
@@ -35,8 +35,8 @@ export function exportSections(items:Appointment[],m:Masters,split:boolean):Expo
  return split?[...sections.filter(s=>s.part==='午前'),...sections.filter(s=>s.part==='午後')]:sections;
 }
 
-// 次回訪問日は「12/24(木)」、出力日と年が違えば「2027/1/7(木)」。日数は出力日からの暦日。
-export function nextVisitLabel(day:string,next:string){const k=dateKey(next),d=new Date(k+'T00:00:00Z');return `${k.slice(0,4)!==day.slice(0,4)?d.getUTCFullYear()+'/':''}${d.getUTCMonth()+1}/${d.getUTCDate()}(${weekdays[d.getUTCDay()]})`;}
+// 次回訪問日時は「12/24(木) 09:00」、出力日と年が違えば「2027/1/7(木) 09:00」。日数は出力日からの暦日。
+export function nextVisitLabel(day:string,next:string){const k=dateKey(next),d=new Date(k+'T00:00:00Z');return `${k.slice(0,4)!==day.slice(0,4)?d.getUTCFullYear()+'/':''}${d.getUTCMonth()+1}/${d.getUTCDate()}(${weekdays[d.getUTCDay()]}) ${timeKey(next)}`;}
 export const daysUntil=(day:string,next:string)=>Math.round((Date.parse(dateKey(next)+'T00:00:00Z')-Date.parse(day+'T00:00:00Z'))/86400000);
 function cell(a:Appointment,key:ExportColumn,m:Masters,day:string,o:ExportOptions):string{
  const p=m.patients.find(x=>x.id===a.patientId),f=m.facilities.find(x=>x.id===p?.facilityId),next=p?o.nextVisits?.[p.id]:undefined;
@@ -77,7 +77,7 @@ export function dayPrintHtml(day:string,items:Appointment[],m:Masters,o:ExportOp
 header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:2px solid #222;padding-bottom:6px;margin-bottom:12px}h1{font-size:18px;margin:0}header small{color:#555}
 section{margin-bottom:14px;break-inside:auto}section.break{break-before:page}h2{font-size:13px;margin:0 0 5px;display:flex;gap:8px;align-items:baseline}h2 span{font-size:11px;border:1px solid #444;border-radius:3px;padding:0 5px}h2 small{margin-left:auto;font-weight:400;color:#555}
 table{width:100%;border-collapse:collapse;table-layout:auto}th,td{border:1px solid #888;padding:4px 6px;vertical-align:top;text-align:left}th{background:#eee;font-weight:600;white-space:nowrap}tr{break-inside:avoid}
-td.no,th.no{width:22px;text-align:center}td.name{font-weight:600;white-space:nowrap}td.c-time,td.c-number,td.c-mark,td.c-next,td.c-until{white-space:nowrap}td.c-memo,td.c-handover{white-space:pre-wrap;overflow-wrap:anywhere;min-width:160px}
+td.no,th.no{width:22px;text-align:center}td.name{font-weight:600;white-space:nowrap}td.c-time,td.c-number,td.c-mark,td.c-until{white-space:nowrap}td.c-next{white-space:normal;word-break:keep-all}td.c-memo,td.c-handover{white-space:pre-wrap;overflow-wrap:anywhere;min-width:160px}
 .empty{color:#777;padding:20px 0}@media screen{body{max-width:900px;margin:auto}}
 </style></head><body><header><h1>${esc(title)}</h1><small>${esc(office)}${office?' ・ ':''}${items.length}件</small></header>${body||'<p class="empty">予定がありません。</p>'}</body></html>`;
 }
