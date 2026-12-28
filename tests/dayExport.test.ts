@@ -32,16 +32,20 @@ test('print page escapes names and puts the afternoon on a new page when split',
  assert.ok(dayPrintHtml(day,[],m,{columns:[],split:false}).includes('予定がありません'));
 });
 
-test('next visit date and days until it appear in csv and print, with the year when it changes',()=>{
+test('next visit date, time and days until it appear in csv and print, with the year when it changes',()=>{
  const nextVisits={p1:jstDate('2026-11-26','10:00').toISOString(),p2:jstDate('2027-01-07','09:00').toISOString()};
  const csv=dayCsv(day,items,m,{columns:['next','until'],split:false,nextVisits});
  const lines=csv.slice(1).split('\r\n');
- assert.equal(lines[0],'"日付","担当スタッフ","患者名・予定名","次回訪問日","次回まで"');
- assert.ok(lines[1].endsWith('"11/26(木)","7日後"'));
- assert.ok(lines.some(l=>l.includes('"<鈴木>"')&&l.endsWith('"2027/1/7(木)","49日後"')));
+ assert.equal(lines[0],'"日付","担当スタッフ","患者名・予定名","次回訪問日時","次回まで"');
+ assert.ok(lines[1].endsWith('"11/26(木) 10:00","7日後"'));
+ assert.ok(lines.some(l=>l.includes('"<鈴木>"')&&l.endsWith('"2027/1/7(木) 09:00","49日後"')));
  assert.ok(lines.some(l=>l.includes('"会議"')&&l.endsWith('"",""')));
  const html=dayPrintHtml(day,items,m,{columns:['next','until'],split:false,nextVisits});
- assert.ok(html.includes('次回訪問日')&&html.includes('次回まで')&&html.includes('11/26(木)')&&html.includes('7日後'));
+ assert.ok(html.includes('次回訪問日時')&&html.includes('次回まで')&&html.includes('11/26(木) 10:00')&&html.includes('7日後'));
+ for(const render of [dayCsv,dayPrintHtml]){
+  const split=render(day,items,m,{columns:['next'],split:true,nextVisits:{p1:'2026-11-25T23:15:00Z'}});
+  assert.ok(split.includes('11/26(木) 08:15'));
+ }
  assert.ok(!dayPrintHtml(day,items,m,{columns:['next','until'],split:false}).includes('日後'));
 });
 
