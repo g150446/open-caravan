@@ -250,6 +250,8 @@ npm exec --package=wrangler@4 -- wrangler deploy
 | `GOOGLE_MAPS_API_KEY` | シークレット | 任意。訪問ルートを道路の距離・時間で計算する場合だけ設定。Google Cloud で Routes API と Maps Static API を有効にして作ったキー（API の制限でこの2つだけに絞る）。未設定なら見積もりモードで動く |
 | `SLACK_BOT_TOKEN` | シークレット | 任意。Slack の #出勤退勤 の投稿を打刻にする場合だけ設定。下の「Slack の #出勤退勤 との連携」で作る Bot User OAuth Token（`xoxb-…`） |
 | `SLACK_CHANNEL_ID` | テキスト | 任意。#出勤退勤 のチャンネルID（`C…`） |
+| `HEALTH_SLACK_BOT_TOKEN` | シークレット | 任意。電話サーバーの停止を Slack に知らせる専用 bot のトークン。権限は `chat:write` だけにし、勤怠の bot（投稿を読める）は使わない |
+| `HEALTH_SLACK_CHANNEL_ID` | テキスト | 任意。停止と復旧を知らせるチャンネルID（`C…`）。上のトークンと両方あるときだけ動く。サーバーが `POST /api/monitor/voice-health` に送る合図が15分途絶えると1回、戻ると1回投稿する（migration `0015_voice_health.sql`） |
 | `MONITOR_TICKET_SECRET` | シークレット | 任意。会話モニタリング用。32文字以上の乱数で、音声ブリッジの設定と同じ値 |
 | `MONITOR_WS_URL` | テキスト | 任意。会話モニタリングの配信サーバー（`wss://…/ws`）。CSP の `connect-src` にも追加される |
 | `AUTH_PEPPER` | シークレット | 暗号学的乱数32バイト以上。パスワードのハッシュに使用 |

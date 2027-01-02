@@ -1,4 +1,5 @@
 import {manageAiTargets,syncAiTargets} from './ai-targets';
+import {checkVoiceHealth,recordVoiceHealth} from './voice-health';
 import {serveStatic} from './static';
 import {z} from 'zod';
 import type {Env,Actor,Doc} from './types';
@@ -34,6 +35,7 @@ async function api(req:Request,env:Env,url:URL):Promise<Response>{
  if(resource==='agent'){const {staff,token}=await authenticateAgent(req,env);return json(await agent(env,staff,token,method,[id,operation,...rest].filter(x=>x!==undefined),url.searchParams,method==='GET'?null:await bodyOf(req)));}
  const certificateRoute=resource==='staff'&&!!id&&operation==='certificates'&&rest.length<=1,tokenRoute=resource==='staff'&&!!id&&operation==='api-tokens'&&rest.length<=1,geoRoute=resource==='geo';assert(!rest.length||certificateRoute||tokenRoute||geoRoute,404,'APIがありません。');
  if(resource==='monitor'&&id==='ai-targets-sync'&&!operation)return json(await syncAiTargets(req,env));
+ if(resource==='monitor'&&id==='voice-health'&&!operation)return json(await recordVoiceHealth(req,env));
  if(resource==='health'){assert(method==='GET',405,'操作できません。');await revision(env.DB);return json({status:'ok'});}
  if(resource==='auth'&&id==='login'&&method==='POST'){const r=await login(req,env,await bodyOf(req));return json(r.body,200,{'Set-Cookie':r.cookie});}
  if(resource==='setup'&&!operation&&method==='POST'){if(id==='check')return json(await setupCheck(req,env,await bodyOf(req)));if(!id)return json(await setup(req,env,await bodyOf(req)));}
@@ -196,7 +198,10 @@ async function api(req:Request,env:Env,url:URL):Promise<Response>{
 }
 export default {
  // Slack の #出勤退勤 を読む（wrangler の Cron Trigger で毎分）。
- async scheduled(_event:unknown,env:Env,ctx:{waitUntil(p:Promise<unknown>):void}){ctx.waitUntil(pollSlack(env).catch(e=>console.error('slack_poll_failed',e instanceof Error?e.name:'unknown')));},
+ async scheduled(_event:unknown,env:Env,ctx:{waitUntil(p:Promise<unknown>):void}){ctx.waitUntil(pollSlack(env).catch(e=>console.error('slack_poll_failed',e instanceof Error?e.name:'unknown')));
+  // 電話サーバーの停止と復旧を #tel に知らせる。勤怠の読み取りとは別に動かし、片方の失敗が他方に響かないようにする。
+  ctx.waitUntil(checkVoiceHealth(env).catch(e=>console.error('voice_health_failed',e instanceof Error?e.message.slice(0,80):'unknown')));
+ },
  async fetch(req:Request,env:Env){
  let response:Response;try{await requireClientCertificate(req,env);const url=new URL(req.url);if(url.pathname.startsWith('/api/')){assert(env.DB,503,'データベースの設定が必要です。');response=await api(req,env,url);}else{response=env.ASSETS?await env.ASSETS.fetch(req):serveStatic(req);}}
  catch(e){if(e instanceof ApiError)response=json({error:e.message},e.status);else if(e instanceof z.ZodError)response=json({error:e.issues.map(i=>i.message).join(' / ')},400);else{console.error('request_failed',e instanceof Error?e.name:'unknown');response=json({error:'処理に失敗しました。入力を保持したまま再試行してください。'},500);}}

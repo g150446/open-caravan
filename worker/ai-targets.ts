@@ -1,6 +1,7 @@
 import { normalizeAiPhone } from '../src/lib/aiPhone';
 import { assert } from '../src/lib/errors';
 import { audit } from './auth';
+import { verifyBridge } from './bridge-auth';
 import { get } from './store';
 import type { Actor, Env } from './types';
 
@@ -57,15 +58,7 @@ export async function manageAiTargets(env: Env, actor: Actor, method: string, bo
 }
 
 export async function syncAiTargets(req: Request, env: Env) {
- const match = /^Bearer ([0-9]{10})\.([0-9a-f]{64})$/.exec(req.headers.get('Authorization') ?? '');
- const secret = env.MONITOR_TICKET_SECRET;
  assert(req.method === 'GET',405,'操作できません。');
- assert(match && secret && secret.length >= 32 && Math.abs(Math.floor(Date.now()/1000)-Number(match[1])) <= 60,
-  403,'同期の認証に失敗しました。');
- const encoder = new TextEncoder();
- const key = await crypto.subtle.importKey('raw',encoder.encode(secret),{name:'HMAC',hash:'SHA-256'},false,['verify']);
- const signature = Uint8Array.from(match[2].match(/../g)!, value => Number.parseInt(value,16));
- const valid = await crypto.subtle.verify('HMAC',key,signature,encoder.encode('ai-targets-sync:' + match[1]));
- assert(valid,403,'同期の認証に失敗しました。');
+ await verifyBridge(req,env,'ai-targets-sync');
  return { numbers: [...new Set((await activeTargets(env)).map(target=>target.phone))] };
 }
